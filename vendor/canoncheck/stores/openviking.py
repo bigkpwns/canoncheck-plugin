@@ -45,7 +45,7 @@ class OpenVikingStore(KnowledgeStore):
         self.score_threshold = float(spec.raw.get("score_threshold", 0.15))
         self.timeout = float(spec.raw.get("timeout", max(settings.default_timeout_seconds, 8.0)))
         self.fetch_content = bool(spec.raw.get("fetch_content", True))
-        self.max_content_reads = int(spec.raw.get("max_content_reads", 8))
+        self.max_content_reads = int(spec.raw.get("max_content_reads", 16))
         self.reachability = str(spec.raw.get("reachability", "required")).lower()
         self.bypass_proxy = spec.raw.get("bypass_proxy")
         raw_ex_uris = spec.raw.get("exclude_uri_substrings")
@@ -67,7 +67,7 @@ class OpenVikingStore(KnowledgeStore):
                 "viking://user/memories",
                 "viking://agent/memories",
             )
-        self._cache: dict[str, tuple[list[SemanticHit], str | None]] = {}
+        self._cache: dict[str, tuple[list[SemanticHit], str | None, bool]] = {}
         self._lock = threading.Lock()
 
     @staticmethod
@@ -173,19 +173,19 @@ class OpenVikingStore(KnowledgeStore):
             return items
         return []
 
-    def search(self, query: str) -> tuple[list[SemanticHit], str | None]:
+    def search(self, query: str) -> tuple[list[SemanticHit], str | None, bool]:
         with self._lock:
             if query in self._cache:
                 return self._cache[query]
         if not self.endpoint:
             err = "OpenViking endpoint is not configured"
             with self._lock:
-                self._cache[query] = ([], err)
-            return [], err
+                self._cache[query] = ([], err, False)
+            return [], err, False
 
         by_uri: dict[str, SemanticHit] = {}
         content_reads = 0
-        last_error: str | None = None
+        non_404_errors: list[str] = []
         any_succeeded = False
 
         for target in self.target_uris:
@@ -199,11 +199,17 @@ class OpenVikingStore(KnowledgeStore):
                 resp = self._request_json("/api/v1/search/find", payload=body)
                 any_succeeded = True
             except urllib.error.HTTPError as exc:
-                last_error = f"OpenViking HTTP {exc.code} on /api/v1/search/find"
+                if exc.code in {401, 403}:
+                    err = f"OpenViking auth error (HTTP {exc.code}) on /api/v1/search/find"
+                    with self._lock:
+                        self._cache[query] = ([], err, True)
+                    return [], err, True
+                if exc.code != 404:
+                    non_404_errors.append(f"{target}: HTTP {exc.code}")
                 continue
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
                 msg = redact_secrets(str(exc)) if self.settings.redact_secrets else str(exc)
-                last_error = f"OpenViking request failed: {msg}"
+                non_404_errors.append(f"{target}: {msg}")
                 continue
 
             for item in self._extract_items(resp):
@@ -230,18 +236,20 @@ class OpenVikingStore(KnowledgeStore):
                 if prev is None or score > prev.score:
                     by_uri[uri] = SemanticHit(uri=uri, score=score, text=combined)
 
-        if not any_succeeded and last_error is not None:
+        if non_404_errors and (not any_succeeded or len(non_404_errors) > 0):
+            err = f"OpenViking search error: {'; '.join(non_404_errors)}"
             with self._lock:
-                self._cache[query] = ([], last_error)
-            return [], last_error
+                self._cache[query] = ([], err, False)
+            return [], err, False
 
         hits = sorted(by_uri.values(), key=lambda h: (-h.score, h.uri))
         with self._lock:
-            self._cache[query] = (hits, None)
-        return hits, None
+            self._cache[query] = (hits, None, False)
+        return hits, None, False
 
-    def _error_finding(self, fact_id: str, err: str) -> Finding:
-        code = "SOFT_SKIP" if self.reachability == "soft" else "PROBE_ERROR"
+    def _error_finding(self, fact_id: str, err: str, *, fatal: bool = False) -> Finding:
+        # Auth failures (401/403) always fail closed as PROBE_ERROR even on soft stores.
+        code = "PROBE_ERROR" if (fatal or self.reachability != "soft") else "SOFT_SKIP"
         return Finding(
             code=code,
             fact_id=fact_id,
@@ -259,9 +267,9 @@ class OpenVikingStore(KnowledgeStore):
         if live_value is None:
             return []
         query = assertion.query or live_value
-        hits, err = self.search(query)
+        hits, err, is_fatal = self.search(query)
         if err is not None:
-            return [self._error_finding(fact_id, err)]
+            return [self._error_finding(fact_id, err, fatal=is_fatal)]
 
         safe_live = redact_secrets(live_value) if self.settings.redact_secrets else live_value
         if assertion.pattern:
@@ -346,9 +354,9 @@ class OpenVikingStore(KnowledgeStore):
 
     def sweep_retired(self, fact_id: str, retired: RetiredSpec) -> list[Finding]:
         query = retired.query or retired.value
-        hits, err = self.search(query)
+        hits, err, is_fatal = self.search(query)
         if err is not None:
-            return [self._error_finding(fact_id, err)]
+            return [self._error_finding(fact_id, err, fatal=is_fatal)]
 
         needle = retired.value if retired.case_sensitive else retired.value.lower()
         safe_val = redact_secrets(retired.value) if self.settings.redact_secrets else retired.value

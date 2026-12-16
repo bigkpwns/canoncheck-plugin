@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import urllib.parse
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from ..security import redact_secrets, validate_path
 from .base import KnowledgeStore
 
 _FORBIDDEN_SQL_PAT = re.compile(
-    r"(?i)\b(insert|update|delete|drop|alter|attach|detach|pragma|vacuum|replace|create|reindex)\b"
+    r"(?i)\b(insert|update|delete|drop|alter|attach|detach|pragma|vacuum|create|reindex|replace\s+into)\b"
 )
 
 
@@ -66,7 +67,7 @@ class SqliteQueryStore(KnowledgeStore):
 
     def _run_query(self, term: str) -> tuple[list[tuple[str, str]], str | None]:
         try:
-            with self._connect_readonly() as conn:
+            with closing(self._connect_readonly()) as conn:
                 cur = conn.cursor()
                 if ":pattern" in self.query_sql or ":query" in self.query_sql:
                     cur.execute(
@@ -163,8 +164,10 @@ class SqliteQueryStore(KnowledgeStore):
                 )
             return findings
 
-        found = any(live_value.lower() in text.lower() for _, text in rows)
-        if assertion.expect_present and not found:
+        found_rows = [
+            row_id for row_id, text in rows if live_value.lower() in text.lower()
+        ]
+        if assertion.expect_present and not found_rows:
             return [
                 Finding(
                     code="VALUE_DRIFT",
@@ -176,6 +179,21 @@ class SqliteQueryStore(KnowledgeStore):
                     observed_value="absent",
                     verify_cmd=f"canoncheck run --fact {fact_id}",
                 )
+            ]
+        if not assertion.expect_present and found_rows:
+            return [
+                Finding(
+                    code="VALUE_DRIFT",
+                    fact_id=fact_id,
+                    store=self.spec.name,
+                    target=row_id,
+                    retire_uri=row_id,
+                    message="Unexpected value present in SQLite query results",
+                    live_value="absent",
+                    observed_value=safe_live,
+                    verify_cmd=f"canoncheck run --fact {fact_id}",
+                )
+                for row_id in found_rows
             ]
         return []
 

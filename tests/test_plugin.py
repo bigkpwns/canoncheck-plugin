@@ -352,3 +352,59 @@ def test_slash_reconcile_ack_unack_and_setup_cron(
     assert "DRIFT_FOUND" in slash.handle("offline")
     val_args = parser.parse_args(["validate"])
     assert val_args.func(val_args) == 0
+
+
+def test_review_regressions_cwd_relative_config_ack_parity_reconcile_false_and_vendor_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import subprocess
+    import sys
+
+    profile_home, mem = _make_profile_fixture(tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: profile_home)
+
+    # 1. Unknown fact_id rejected by /canoncheck ack
+    bad_ack = slash.handle("ack does.not.exist 7d nope")
+    assert "unknown fact_id" in bad_ack.lower()
+
+    # 2. /canoncheck ack suppresses `hermes canoncheck run` CLI too (parity!)
+    mem.write_text("Endpoint: http://127.0.0.1:12434\nStale: old.lan:12434\n", encoding="utf-8")
+    assert "Accepted `host.endpoint`" in slash.handle("ack host.endpoint 7d planned")
+    parser = argparse.ArgumentParser(prog="hermes canoncheck")
+    plugin_cli.setup_parser(parser)
+    capsys.readouterr()
+    run_args = parser.parse_args(["run"])
+    assert run_args.func(run_args) == 0
+    assert capsys.readouterr().out == "CANON_OK\n"
+    slash.handle("unack host.endpoint")
+
+    # 3. /canoncheck reconcile falls back cleanly when inject_message returns False
+    class _DecliningCtx:
+        def inject_message(self, content: str, *, role: str = "user", session_key: str = "") -> bool:
+            return False
+
+    declined_msg = slash.handle("reconcile", ctx=_DecliningCtx(), session_key="sess-1")
+    assert "declined" in declined_msg.lower()
+    assert "```json" in declined_msg
+
+    # 4. Relative -c ./custom.yaml resolves from cwd, not HERMES_HOME
+    proj_dir = tmp_path / "other_project"
+    proj_dir.mkdir()
+    custom_cfg = proj_dir / "custom.yaml"
+    custom_cfg.write_text(
+        'version: 1\nstores: {}\nfacts:\n  - id: cwd.ok\n    probe: {type: static, value: "ok"}\n    stores: []\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(proj_dir)
+    capsys.readouterr()
+    rel_args = parser.parse_args(["run", "-c", "./custom.yaml"])
+    assert rel_args.func(rel_args) == 0
+    assert capsys.readouterr().out == "CANON_OK\n"
+
+    # 5. sync_vendor.py --check passes when sibling repo exists
+    sync_script = PLUGIN_ROOT / "scripts" / "sync_vendor.py"
+    sibling_src = PLUGIN_ROOT.parent / "canoncheck" / "src" / "canoncheck"
+    if sibling_src.is_dir():
+        proc = subprocess.run([sys.executable, str(sync_script), "--check"], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr

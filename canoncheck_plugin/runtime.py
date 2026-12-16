@@ -80,6 +80,7 @@ def ensure_core_importable(*, settings: dict[str, Any] | None = None) -> Any:
         candidates.append(Path(cfg_src).expanduser())
     candidates.append(_PLUGIN_ROOT.parent / "canoncheck" / "src")
     candidates.append(_PLUGIN_ROOT / "vendor")
+    candidates.append(Path(__file__).resolve().parent / "vendor")
 
     for candidate in candidates:
         resolved = candidate.resolve(strict=False)

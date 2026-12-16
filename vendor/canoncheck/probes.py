@@ -459,6 +459,7 @@ def _probe_tls_cert(probe: dict[str, Any], settings: AuditSettings) -> ProbeResu
     sni = str(probe.get("sni") or host).strip()
     min_days = int(probe.get("min_days_valid", 14))
     timeout = float(probe.get("timeout", settings.default_timeout_seconds))
+    ipv4_only = bool(probe.get("ipv4_only", True))
     reachability = str(probe.get("reachability", "required")).strip().lower()
     verify = bool(probe.get("verify", True))
 
@@ -467,8 +468,24 @@ def _probe_tls_cert(probe: dict[str, Any], settings: AuditSettings) -> ProbeResu
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
 
+    def _open_tcp() -> socket.socket:
+        if not ipv4_only:
+            return socket.create_connection((host, port), timeout=timeout)
+        infos = socket.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        last_exc: OSError | None = None
+        for af, socktype, proto, _, sockaddr in infos:
+            s = socket.socket(af, socktype, proto)
+            s.settimeout(timeout)
+            try:
+                s.connect(sockaddr)
+                return s
+            except OSError as exc:
+                last_exc = exc
+                s.close()
+        raise last_exc or OSError(f"Could not connect IPv4 to {host}:{port}")
+
     try:
-        with socket.create_connection((host, port), timeout=timeout) as raw_sock:
+        with _open_tcp() as raw_sock:
             with ctx.wrap_socket(raw_sock, server_hostname=sni) as tls_sock:
                 cert = tls_sock.getpeercert()
     except ssl.SSLCertVerificationError as exc:

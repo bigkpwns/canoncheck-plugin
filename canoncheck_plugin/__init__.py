@@ -14,7 +14,9 @@ PLUGIN_NAME = "canoncheck"
 SKILL_NAME = "canoncheck"
 # Kept <= 60 chars for Hermes skill listing limits.
 SKILL_DESCRIPTION = "Audit and reconcile live-state vs. knowledge-store drift."
-SKILL_MD = Path(__file__).resolve().parent.parent / "skills" / SKILL_NAME / "SKILL.md"
+_REPO_SKILL_MD = Path(__file__).resolve().parent.parent / "skills" / SKILL_NAME / "SKILL.md"
+_PKG_SKILL_MD = Path(__file__).resolve().parent / "skills" / SKILL_NAME / "SKILL.md"
+SKILL_MD = _REPO_SKILL_MD if _REPO_SKILL_MD.is_file() else _PKG_SKILL_MD
 
 
 def register(ctx) -> None:

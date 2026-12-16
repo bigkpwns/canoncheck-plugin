@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -9,21 +10,31 @@ from typing import Any
 
 from . import onboarding, runtime
 
-_MONITOR_WRAPPER = '''#!/usr/bin/env python3
+_MONITOR_WRAPPER_TEMPLATE = '''#!/usr/bin/env python3
 """Deterministic 0-token monitor_script wrapper for `hermes canoncheck`."""
 from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
+
+HERMES_BIN = {hermes_bin!r}
+CONFIG_PATH = {config_path!r}
+ACKS_PATH = {acks_path!r}
+TIMEOUT_SECONDS = 120
 
 
 def main() -> int:
+    cmd = [HERMES_BIN, "canoncheck", "run", "-c", CONFIG_PATH, "--monitor"]
+    if Path(ACKS_PATH).is_file():
+        cmd.extend(["--acks", ACKS_PATH])
     proc = subprocess.run(
-        ["hermes", "canoncheck", "run", "--monitor"],
+        cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=TIMEOUT_SECONDS,
         shell=False,
     )
     if proc.stdout:
@@ -65,6 +76,7 @@ def setup_parser(parser: Any) -> None:
         help="Output format (default: text)",
     )
     run_p.add_argument("--state", default=None, help="Optional JSON state file for flapping debounce")
+    run_p.add_argument("--acks", default=None, help="Optional JSON risk-acceptance file (defaults to HERMES_HOME/canoncheck-acks.json if present)")
     run_p.add_argument(
         "--monitor",
         action="store_true",
@@ -131,13 +143,23 @@ def setup_parser(parser: Any) -> None:
 
 def _handle_setup_cron(args: Any) -> int:
     home = runtime.get_hermes_home()
+    settings = runtime.load_plugin_settings(hermes_home=home)
+    cfg_path = runtime.resolve_config_path(None, hermes_home=home, settings=settings)
+    acks_file = runtime.acks_path(hermes_home=home)
+    hermes_bin = shutil.which("hermes") or "hermes"
+
     script_name = "canoncheck_monitor.py"
     script_path = home / "scripts" / script_name
     if script_path.exists() and not getattr(args, "force", False):
         print(f"Monitor script already exists: {script_path} (pass --force to overwrite)")
     else:
         script_path.parent.mkdir(parents=True, exist_ok=True)
-        script_path.write_text(_MONITOR_WRAPPER, encoding="utf-8", newline="\n")
+        body = _MONITOR_WRAPPER_TEMPLATE.format(
+            hermes_bin=hermes_bin,
+            config_path=str(cfg_path),
+            acks_path=str(acks_file),
+        )
+        script_path.write_text(body, encoding="utf-8", newline="\n")
         print(f"Wrote 0-token monitor wrapper to {script_path}")
 
     prompt = (
@@ -232,10 +254,14 @@ def handle(args: Any) -> int:
         cfg_path = runtime.resolve_config_path(
             getattr(args, "config", None),
             settings=settings,
+            cwd=Path.cwd(),
         )
     except ValueError as exc:
         print(f"canoncheck: {exc}", file=sys.stderr)
         return 2
+
+    default_acks = runtime.acks_path()
+    acks_arg = getattr(args, "acks", None) or (str(default_acks) if default_acks.is_file() else None)
 
     if subcmd in {"doctor", "validate"}:
         cli_argv = [subcmd, "-c", str(cfg_path)]
@@ -261,6 +287,8 @@ def handle(args: Any) -> int:
             cli_argv.extend(["--tag", t])
         if getattr(args, "offline", False):
             cli_argv.append("--offline")
+        if acks_arg:
+            cli_argv.extend(["--acks", acks_arg])
         return core_main(cli_argv)
 
     if subcmd == "verify-retire":
@@ -302,6 +330,8 @@ def handle(args: Any) -> int:
         cli_argv.extend(["--format", args.format])
     if getattr(args, "state", None):
         cli_argv.extend(["--state", args.state])
+    if acks_arg:
+        cli_argv.extend(["--acks", acks_arg])
     if getattr(args, "monitor", False):
         cli_argv.append("--monitor")
     return core_main(cli_argv)

@@ -4,6 +4,7 @@ import hashlib
 import json
 import shutil
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -35,6 +36,26 @@ _NETWORK_STORE_TYPES = {
     "http_search",
     *HTTP_SEARCH_PRESETS.keys(),
 }
+
+
+def load_acks_file(path: Path | None) -> dict[str, dict[str, str]]:
+    if path is None or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    acks = data.get("acks") if isinstance(data, dict) else None
+    if not isinstance(acks, dict):
+        return {}
+    return {
+        str(k): {
+            "accepted_until": str(v.get("accepted_until", "")),
+            "reason": str(v.get("reason", "")),
+        }
+        for k, v in acks.items()
+        if isinstance(v, dict) and v.get("accepted_until")
+    }
 
 
 def _load_streaks(state_path: Path | None) -> dict[str, int]:
@@ -393,18 +414,29 @@ def run_doctor(config: CanonConfig) -> list[DoctorCheck]:
     for name, spec in sorted(config.stores.items()):
         stype = spec.type.strip().lower()
         if stype in {"markdown", "obsidian", "skills"}:
-            root = Path(str(spec.raw.get("root", "")))
-            if root.is_dir():
-                checks.append(DoctorCheck(name=f"store:{name}", ok=True, detail=f"{stype} root ok ({root})"))
-            else:
+            raw_root = str(spec.raw.get("root") or "").strip()
+            if not raw_root:
                 checks.append(
                     DoctorCheck(
                         name=f"store:{name}",
                         ok=False,
                         level="error",
-                        detail=f"{stype} root missing: {root}",
+                        detail=f"{stype} root is empty or unset",
                     )
                 )
+            else:
+                root = Path(raw_root)
+                if root.is_dir():
+                    checks.append(DoctorCheck(name=f"store:{name}", ok=True, detail=f"{stype} root ok ({root})"))
+                else:
+                    checks.append(
+                        DoctorCheck(
+                            name=f"store:{name}",
+                            ok=False,
+                            level="error",
+                            detail=f"{stype} root missing: {root}",
+                        )
+                    )
         elif stype in {"flat_memory", "memory"}:
             files = [Path(str(f)) for f in (spec.raw.get("files") or [])]
             missing = [str(f) for f in files if not f.is_file()]
@@ -496,7 +528,7 @@ def run_doctor(config: CanonConfig) -> list[DoctorCheck]:
         elif stype in {"sqlite_query", "sqlite", "holographic"}:
             try:
                 store = SqliteQueryStore(spec, config.settings)
-                with store._connect_readonly():
+                with closing(store._connect_readonly()):
                     pass
                 checks.append(
                     DoctorCheck(
@@ -517,18 +549,25 @@ def run_doctor(config: CanonConfig) -> list[DoctorCheck]:
                     )
                 )
 
-    uses_ssh = any(
-        isinstance(f.probe, dict) and f.probe.get("type") == "ssh_command" for f in config.facts
-    )
-    if uses_ssh:
-        ssh_bin = _resolve_ssh_binary(None)
+    ssh_bins: list[tuple[str, Any]] = []
+    seen_bins: set[str] = set()
+    for fact in config.facts:
+        if isinstance(fact.probe, dict) and fact.probe.get("type") == "ssh_command":
+            explicit = fact.probe.get("ssh_binary")
+            key = str(explicit or "").strip()
+            if key not in seen_bins:
+                seen_bins.add(key)
+                ssh_bins.append((key or "default", explicit))
+    for label, explicit in ssh_bins:
+        ssh_bin = _resolve_ssh_binary(explicit)
         resolved = ssh_bin if Path(ssh_bin).is_file() else shutil.which(ssh_bin)
+        check_name = "probe:ssh" if label == "default" else f"probe:ssh:{label}"
         if resolved:
-            checks.append(DoctorCheck(name="probe:ssh", ok=True, detail=f"SSH binary resolved: {resolved}"))
+            checks.append(DoctorCheck(name=check_name, ok=True, detail=f"SSH binary resolved: {resolved}"))
         else:
             checks.append(
                 DoctorCheck(
-                    name="probe:ssh",
+                    name=check_name,
                     ok=False,
                     level="error",
                     detail=f"SSH binary not found: {ssh_bin}",

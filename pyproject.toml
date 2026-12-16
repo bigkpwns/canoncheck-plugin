@@ -24,6 +24,10 @@ canoncheck = "canoncheck_plugin:register"
 [tool.hatch.build.targets.wheel]
 packages = ["canoncheck_plugin"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "canoncheck_plugin/skills"
+"vendor" = "canoncheck_plugin/vendor"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

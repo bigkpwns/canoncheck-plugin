@@ -7,7 +7,7 @@ from typing import Sequence
 
 from . import __version__
 from .config import load_config, validate_config
-from .engine import run_audit, run_doctor, write_receipt
+from .engine import load_acks_file, run_audit, run_doctor, write_receipt
 from .formatters import (
     format_diff,
     format_doctor,
@@ -128,6 +128,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional local JSON state file for min_consecutive_failures flapping debounce",
     )
     run_p.add_argument(
+        "--acks",
+        default=None,
+        help="Optional JSON file of time-boxed risk acceptances (e.g., canoncheck-acks.json)",
+    )
+    run_p.add_argument(
         "--monitor",
         action="store_true",
         help="Exit 0 even on drift (for hash-gated monitor_script cron wrappers)",
@@ -150,6 +155,7 @@ def _build_parser() -> argparse.ArgumentParser:
     diff_p.add_argument("--tag", action="append", default=[], help="Restrict to fact tag (repeatable)")
     diff_p.add_argument("--workers", type=int, default=4, help="Parallel worker threads (default: 4)")
     diff_p.add_argument("--offline", action="store_true", help="Skip network probes/stores as SOFT_SKIP")
+    diff_p.add_argument("--acks", default=None, help="Optional JSON file of time-boxed risk acceptances")
 
     list_p = sub.add_parser("list", help="List configured stores, facts, probes, and tombstones")
     list_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
@@ -248,6 +254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.write(format_doctor(checks, as_json=bool(args.json)))
             return 0 if all(c.ok for c in checks) else 1
         if args.command == "diff":
+            extra_acks = load_acks_file(Path(args.acks).expanduser()) if args.acks else None
             report = run_audit(
                 config,
                 fact_filter=args.fact or None,
@@ -255,6 +262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tag_filter=args.tag or None,
                 offline=bool(args.offline),
                 workers=int(args.workers),
+                extra_acks=extra_acks,
             )
             sys.stdout.write(format_diff(report, redact=config.settings.redact_secrets))
             return 0 if not report.has_failure("error") else 1
@@ -272,6 +280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fail_on = "info"
         else:
             state_path = Path(args.state).expanduser() if args.state else None
+            extra_acks = load_acks_file(Path(args.acks).expanduser()) if args.acks else None
             report = run_audit(
                 config,
                 fact_filter=args.fact or None,
@@ -280,6 +289,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 offline=bool(args.offline),
                 workers=int(args.workers),
                 state_path=state_path,
+                extra_acks=extra_acks,
             )
             if args.receipt:
                 write_receipt(config, report, Path(args.receipt).expanduser())

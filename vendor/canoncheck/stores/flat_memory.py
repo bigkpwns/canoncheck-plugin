@@ -155,6 +155,19 @@ class FlatMemoryStore(KnowledgeStore):
                     verify_cmd=f"canoncheck run --fact {fact_id}",
                 )
             )
+        elif not assertion.pattern and not assertion.expect_present and matched:
+            findings.append(
+                Finding(
+                    code="VALUE_DRIFT",
+                    fact_id=fact_id,
+                    store=self.spec.name,
+                    target=assertion.file or self.spec.name,
+                    message="Unexpected value present in memory files",
+                    live_value="absent",
+                    observed_value=safe_live,
+                    verify_cmd=f"canoncheck run --fact {fact_id}",
+                )
+            )
         return findings
 
     def sweep_retired(self, fact_id: str, retired: RetiredSpec) -> list[Finding]:

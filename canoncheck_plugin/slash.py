@@ -58,10 +58,25 @@ def handle(raw_args: str = "", *, ctx: Any = None, session_key: str = "") -> str
         days = int(dm.group(1))
         reason = " ".join(tokens[3:]).strip()
         try:
+            settings = runtime.load_plugin_settings()
+            runtime.ensure_core_importable(settings=settings)
+            from canoncheck.config import load_config
+
+            cfg_path = runtime.resolve_config_path(
+                None,
+                settings=settings,
+                cwd=runtime.resolve_session_cwd(),
+            )
+            cfg = load_config(cfg_path)
+            known_ids = {f.id for f in cfg.facts}
+            if fact_id not in known_ids:
+                return f"canoncheck error: unknown fact_id '{fact_id}' in {cfg_path.name}"
             until = runtime.save_ack(fact_id, days, reason)
             suffix = f" ({reason})" if reason else ""
             return f"Accepted `{fact_id}` until {until}{suffix}."
-        except ValueError as exc:
+        except (runtime.CoreLibraryMissingError, ValueError) as exc:
+            return f"canoncheck error: {exc}"
+        except Exception as exc:
             return f"canoncheck error: {exc}"
 
     if tokens and tokens[0].lower() == "unack":
@@ -172,8 +187,13 @@ def handle(raw_args: str = "", *, ctx: Any = None, session_key: str = "") -> str
                     "verify clean state with `canoncheck_run` / `canoncheck_verify_retire`.\n\n"
                     f"```json\n{manifest}\n```"
                 )
-                inject_fn(prompt, role="user", session_key=session_key)
-                return f"Drift detected ({len(report.findings)} finding(s)); queued reconciliation turn."
+                injected = inject_fn(prompt, role="user", session_key=session_key)
+                if injected is not False:
+                    return f"Drift detected ({len(report.findings)} finding(s)); queued reconciliation turn."
+                return (
+                    f"Drift detected ({len(report.findings)} finding(s)); gateway declined message injection. "
+                    f"Reconciliation manifest:\n```json\n{manifest}\n```"
+                )
             return f"Drift detected ({len(report.findings)} finding(s)). Reconciliation manifest:\n```json\n{manifest}\n```"
 
         if mode == "verify" and fact_id_target:

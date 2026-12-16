@@ -172,7 +172,7 @@ class HttpSearchStore(KnowledgeStore):
             if isinstance(raw_ex, list)
             else ()
         )
-        self._cache: dict[str, tuple[list[SearchHit], str | None]] = {}
+        self._cache: dict[str, tuple[list[SearchHit], str | None, bool]] = {}
         self._lock = threading.Lock()
 
     def _headers(self) -> dict[str, str]:
@@ -224,15 +224,15 @@ class HttpSearchStore(KnowledgeStore):
             hits.append(SearchHit(item_id=item_id, text=text))
         return hits
 
-    def search(self, query: str) -> tuple[list[SearchHit], str | None]:
+    def search(self, query: str) -> tuple[list[SearchHit], str | None, bool]:
         with self._lock:
             if query in self._cache:
                 return self._cache[query]
         if not self.endpoint or not self.endpoint.startswith(("http://", "https://")):
             err = f"{self.preset_name} endpoint is missing or invalid"
             with self._lock:
-                self._cache[query] = ([], err)
-            return [], err
+                self._cache[query] = ([], err, False)
+            return [], err, False
 
         replacements = {"query": query, "user_id": self.user_id}
         url = self.endpoint
@@ -253,24 +253,29 @@ class HttpSearchStore(KnowledgeStore):
                 raw_body = resp.read(_MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
             parsed = json.loads(raw_body)
         except urllib.error.HTTPError as exc:
-            err = f"{self.preset_name} HTTP {exc.code}"
+            is_auth = exc.code in {401, 403}
+            err = (
+                f"{self.preset_name} auth error (HTTP {exc.code})"
+                if is_auth
+                else f"{self.preset_name} HTTP {exc.code}"
+            )
             with self._lock:
-                self._cache[query] = ([], err)
-            return [], err
+                self._cache[query] = ([], err, is_auth)
+            return [], err, is_auth
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             msg = redact_secrets(str(exc)) if self.settings.redact_secrets else str(exc)
             err = f"{self.preset_name} request failed: {msg}"
             with self._lock:
-                self._cache[query] = ([], err)
-            return [], err
+                self._cache[query] = ([], err, False)
+            return [], err, False
 
         hits = self._extract_hits(parsed)
         with self._lock:
-            self._cache[query] = (hits, None)
-        return hits, None
+            self._cache[query] = (hits, None, False)
+        return hits, None, False
 
-    def _error_finding(self, fact_id: str, err: str) -> Finding:
-        code = "SOFT_SKIP" if self.reachability == "soft" else "PROBE_ERROR"
+    def _error_finding(self, fact_id: str, err: str, *, fatal: bool = False) -> Finding:
+        code = "PROBE_ERROR" if (fatal or self.reachability != "soft") else "SOFT_SKIP"
         return Finding(
             code=code,
             fact_id=fact_id,
@@ -288,9 +293,9 @@ class HttpSearchStore(KnowledgeStore):
         if live_value is None:
             return []
         query = assertion.query or live_value
-        hits, err = self.search(query)
+        hits, err, is_fatal = self.search(query)
         if err is not None:
-            return [self._error_finding(fact_id, err)]
+            return [self._error_finding(fact_id, err, fatal=is_fatal)]
 
         safe_live = redact_secrets(live_value) if self.settings.redact_secrets else live_value
         if assertion.pattern:
@@ -375,9 +380,9 @@ class HttpSearchStore(KnowledgeStore):
 
     def sweep_retired(self, fact_id: str, retired: RetiredSpec) -> list[Finding]:
         query = retired.query or retired.value
-        hits, err = self.search(query)
+        hits, err, is_fatal = self.search(query)
         if err is not None:
-            return [self._error_finding(fact_id, err)]
+            return [self._error_finding(fact_id, err, fatal=is_fatal)]
 
         needle = retired.value if retired.case_sensitive else retired.value.lower()
         safe_val = redact_secrets(retired.value) if self.settings.redact_secrets else retired.value
