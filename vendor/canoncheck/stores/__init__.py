@@ -8,6 +8,7 @@ from .flat_memory import FlatMemoryStore
 from .http_search import HTTP_SEARCH_PRESETS, HttpSearchStore
 from .markdown import MarkdownStore
 from .openviking import OpenVikingStore
+from .repo_refs import RepoRefsStore
 from .skills import SkillsStore
 from .sqlite_store import SqliteQueryStore
 
@@ -23,6 +24,8 @@ def build_store(
         return MarkdownStore(spec, settings, today=today)
     if stype == "skills":
         return SkillsStore(spec, settings, today=today)
+    if stype == "repo_refs":
+        return RepoRefsStore(spec, settings, today=today)
     if stype in {"flat_memory", "memory"}:
         return FlatMemoryStore(spec, settings, today=today)
     if stype in {"openviking", "semantic_http"}:

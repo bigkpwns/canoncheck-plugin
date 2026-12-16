@@ -51,6 +51,7 @@ _KNOWN_STORE_TYPES = {
     "sqlite_query",
     "sqlite",
     "holographic",
+    "repo_refs",
 }
 _MAX_INCLUDE_DEPTH = 5
 
@@ -392,6 +393,15 @@ def validate_config(config: CanonConfig) -> list[str]:
     for sname, spec in sorted(config.stores.items()):
         if spec.type.strip().lower() not in _KNOWN_STORE_TYPES:
             errors.append(f"store '{sname}': unsupported type '{spec.type}'")
+        if spec.type.strip().lower() == "repo_refs":
+            docs_raw = spec.raw.get("docs")
+            if docs_raw is not None and not isinstance(docs_raw, (list, str)):
+                errors.append(f"store '{sname}': docs must be a list of strings")
+            ignore_raw = spec.raw.get("ignore_patterns")
+            if ignore_raw is not None and not isinstance(ignore_raw, (list, str)):
+                errors.append(
+                    f"store '{sname}': ignore_patterns must be a list of glob patterns"
+                )
 
     for fact in config.facts:
         if fact.probe is not None:

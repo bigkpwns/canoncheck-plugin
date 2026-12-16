@@ -103,6 +103,26 @@ def _check_all_match(items: Any, spec: dict[str, Any]) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _regex_extract(text: str, pattern: str) -> str | None:
+    m = re.search(pattern, text, re.MULTILINE)
+    if not m:
+        return None
+    return (
+        m.group("value")
+        if "value" in m.groupdict()
+        else m.group(1) if m.groups() else m.group(0)
+    ).strip()
+
+
+def _probe_path_value(val: Any, probe: dict[str, Any]) -> ProbeResult:
+    if "regex" in probe:
+        extracted = _regex_extract(str(val), str(probe["regex"]))
+        if extracted is None:
+            return ProbeResult(ok=False, error="Regex did not match extracted value")
+        return ProbeResult(ok=True, value=extracted, raw=extracted)
+    return ProbeResult(ok=True, value=str(val), raw=val)
+
+
 def _probe_file_value(probe: dict[str, Any], settings: AuditSettings) -> ProbeResult:
     raw_path = probe.get("path")
     if not raw_path:
@@ -138,28 +158,23 @@ def _probe_file_value(probe: dict[str, Any], settings: AuditSettings) -> ProbeRe
                 val: Any = _count_where(data, where)
             else:
                 val = data
-            return ProbeResult(ok=True, value=str(val), raw=val)
+            return _probe_path_value(val, probe)
 
         if "yaml_path" in probe:
             data = yaml.safe_load(text)
             val = _traverse_path(data, str(probe["yaml_path"]))
-            return ProbeResult(ok=True, value=str(val), raw=val)
+            return _probe_path_value(val, probe)
 
         if "toml_path" in probe:
             data = tomllib.loads(text)
             val = _traverse_path(data, str(probe["toml_path"]))
-            return ProbeResult(ok=True, value=str(val), raw=val)
+            return _probe_path_value(val, probe)
 
         if "regex" in probe:
-            m = re.search(str(probe["regex"]), text, re.MULTILINE)
-            if not m:
+            extracted = _regex_extract(text, str(probe["regex"]))
+            if extracted is None:
                 return ProbeResult(ok=False, error="Regex did not match file content")
-            extracted = (
-                m.group("value")
-                if "value" in m.groupdict()
-                else m.group(1) if m.groups() else m.group(0)
-            )
-            return ProbeResult(ok=True, value=extracted.strip(), raw=extracted)
+            return ProbeResult(ok=True, value=extracted, raw=extracted)
 
         return ProbeResult(ok=True, value=text.strip(), raw=text)
     except Exception as exc:

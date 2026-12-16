@@ -413,7 +413,7 @@ def run_doctor(config: CanonConfig) -> list[DoctorCheck]:
 
     for name, spec in sorted(config.stores.items()):
         stype = spec.type.strip().lower()
-        if stype in {"markdown", "obsidian", "skills"}:
+        if stype in {"markdown", "obsidian", "skills", "repo_refs"}:
             raw_root = str(spec.raw.get("root") or "").strip()
             if not raw_root:
                 checks.append(

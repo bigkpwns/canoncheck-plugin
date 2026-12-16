@@ -60,6 +60,23 @@ def format_text(
     return "\n".join(lines) + "\n"
 
 
+def format_antigravity(report: RunReport, *, redact: bool = True) -> str:
+    """Format drift as an Antigravity SessionStart hook payload (empty JSON object when clean)."""
+    if report.is_clean:
+        return "{}\n"
+    text = format_text(report, quiet=True, redact=redact).rstrip("\n")
+    payload = {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": f"canoncheck drift detected:\n{text}"
+                }
+            }
+        ]
+    }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
+
+
 def format_json(report: RunReport, *, redact: bool = True) -> str:
     verify_cmds = sorted({f.verify_cmd for f in report.findings if f.verify_cmd})
     payload = {

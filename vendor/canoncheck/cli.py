@@ -9,6 +9,7 @@ from . import __version__
 from .config import load_config, validate_config
 from .engine import load_acks_file, run_audit, run_doctor, write_receipt
 from .formatters import (
+    format_antigravity,
     format_diff,
     format_doctor,
     format_github,
@@ -118,9 +119,9 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--json", action="store_true", help="Shorthand for --format json")
     run_p.add_argument(
         "--format",
-        choices=["text", "json", "github", "sarif"],
+        choices=["text", "json", "github", "sarif", "antigravity"],
         default="text",
-        help="Output format (default: text)",
+        help="Output format (default: text; 'antigravity' emits SessionStart hook JSON only on drift)",
     )
     run_p.add_argument(
         "--state",
@@ -178,6 +179,18 @@ def _build_parser() -> argparse.ArgumentParser:
     init_p = sub.add_parser("init", help="Write a starter canoncheck.yaml")
     init_p.add_argument("-o", "--output", default="canoncheck.yaml", help="Destination YAML path")
     init_p.add_argument("--force", action="store_true", help="Overwrite existing file")
+    init_p.add_argument(
+        "--repo",
+        action="store_true",
+        help="Scan manifests and agent instruction files in cwd for a repo-aware starter",
+    )
+
+    mcp_p = sub.add_parser(
+        "mcp", help="Run a read-only stdio Model Context Protocol (MCP) server"
+    )
+    mcp_p.add_argument(
+        "--version", action="version", version=f"%(prog)s {__version__}"
+    )
 
     return parser
 
@@ -187,13 +200,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
+    if args.command == "mcp":
+        from .mcp import serve
+
+        return serve()
+
     if args.command == "init":
         dest = Path(args.output)
         if dest.exists() and not args.force:
             print(f"canoncheck: '{dest}' already exists (pass --force to overwrite)", file=sys.stderr)
             return 2
+        if args.repo:
+            from .init_repo import generate_repo_config
+
+            try:
+                content = generate_repo_config(Path.cwd())
+            except (CanonCheckError, ValueError) as exc:
+                print(f"canoncheck: {exc}", file=sys.stderr)
+                return 2
+        else:
+            content = _STARTER_CONFIG
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(_STARTER_CONFIG, encoding="utf-8", newline="\n")
+        dest.write_text(content, encoding="utf-8", newline="\n")
         print(f"Wrote starter config to {dest}")
         return 0
 
@@ -308,6 +336,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(format_github(report, redact=redact))
     elif fmt == "sarif":
         sys.stdout.write(format_sarif(report, redact=redact))
+    elif fmt == "antigravity":
+        sys.stdout.write(format_antigravity(report, redact=redact))
     else:
         sys.stdout.write(
             format_text(
