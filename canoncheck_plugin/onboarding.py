@@ -273,13 +273,13 @@ def generate_hermes_config(hermes_home: Path, *, user_home: Path | None = None) 
             _add_fact(
                 {
                     "id": f"edge.tls_{_slug(sname)}",
-                    "description": f"TLS certificate validity for {sname} ({tls_host}; tune min_days_valid for short-lived certs)",
+                    "description": f"TLS certificate validity for {sname} ({tls_host}; raise min_days_valid for 90-day certs)",
                     "tags": ["edge", "security"],
                     "probe": {
                         "type": "tls_cert",
                         "host": tls_host,
                         "port": 443,
-                        "min_days_valid": 14,
+                        "min_days_valid": 2,
                         "ipv4_only": True,
                         "reachability": "soft",
                     },
@@ -394,13 +394,13 @@ def generate_hermes_config(hermes_home: Path, *, user_home: Path | None = None) 
             _add_fact(
                 {
                     "id": f"edge.tls_{_slug(dom)}",
-                    "description": f"TLS certificate validity for {dom} referenced in MEMORY.md",
+                    "description": f"TLS certificate validity for {dom} referenced in MEMORY.md (raise min_days_valid for 90-day certs)",
                     "tags": ["edge", "security"],
                     "probe": {
                         "type": "tls_cert",
                         "host": dom,
                         "port": 443,
-                        "min_days_valid": 14,
+                        "min_days_valid": 2,
                         "ipv4_only": True,
                         "reachability": "soft",
                     },

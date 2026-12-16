@@ -107,8 +107,9 @@ def suggest_config(target_dir: str | Path, *, settings: AuditSettings | None = N
     local_ports: dict[int, str] = {}
     lan_targets: dict[tuple[str, int], str] = {}
     private_targets: dict[tuple[str, int], str] = {}
-    https_domains: dict[str, str] = {}
+    https_domains: dict[str, set[str]] = {}
     ssh_targets: dict[str, str] = {}
+    dated_doc_pat = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
 
     for cur_root, dirs, files in os.walk(root):
         cur_path = Path(cur_root)
@@ -138,7 +139,7 @@ def suggest_config(target_dir: str | Path, *, settings: AuditSettings | None = N
                 continue
 
             fm, _ = parse_frontmatter(text)
-            if "last_verified" in fm:
+            if "last_verified" in fm and not dated_doc_pat.search(Path(rel).stem):
                 fid = f"doc.{_slug(Path(rel).stem)}.freshness"
                 if fid not in seen_ids:
                     seen_ids.add(fid)
@@ -175,8 +176,8 @@ def suggest_config(target_dir: str | Path, *, settings: AuditSettings | None = N
                         private_targets[(host, port)] = rel
                 for m in _HTTPS_HOST_PAT.finditer(line):
                     host = m.group(1).lower()
-                    if _is_candidate_public_domain(host) and host not in https_domains:
-                        https_domains[host] = rel
+                    if _is_candidate_public_domain(host):
+                        https_domains.setdefault(host, set()).add(rel)
                 for m in _SSH_CMD_PAT.finditer(line):
                     target = m.group(1).strip()
                     if target and target not in ssh_targets:
@@ -271,20 +272,26 @@ def suggest_config(target_dir: str | Path, *, settings: AuditSettings | None = N
                 }
             )
 
-    for host, rel in sorted(https_domains.items())[:6]:
+    # Prefer domains referenced across multiple notes (self-hosted/core services over one-off citations).
+    ranked_domains = sorted(https_domains.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    multi_doc_domains = [(h, sorted(rels)) for h, rels in ranked_domains if len(rels) > 1]
+    selected_domains = multi_doc_domains[:6] if multi_doc_domains else [(h, sorted(rels)) for h, rels in ranked_domains[:6]]
+
+    for host, rels in selected_domains:
+        rel_desc = rels[0] if len(rels) == 1 else f"{rels[0]} (+{len(rels) - 1} more)"
         tls_id = f"edge.tls_{_slug(host)}"
         if tls_id not in seen_ids:
             seen_ids.add(tls_id)
             facts.append(
                 {
                     "id": tls_id,
-                    "description": f"TLS certificate validity for {host} referenced in {rel} (tune min_days_valid for short-lived certs)",
+                    "description": f"TLS certificate validity for {host} referenced in {rel_desc} (raise min_days_valid for 90-day certs)",
                     "tags": ["edge", "security"],
                     "probe": {
                         "type": "tls_cert",
                         "host": host,
                         "port": 443,
-                        "min_days_valid": 14,
+                        "min_days_valid": 2,
                         "ipv4_only": True,
                         "reachability": "soft",
                     },
@@ -297,7 +304,7 @@ def suggest_config(target_dir: str | Path, *, settings: AuditSettings | None = N
             facts.append(
                 {
                     "id": dns_id,
-                    "description": f"Public DoH A record resolves for {host} referenced in {rel}",
+                    "description": f"Public DoH A record resolves for {host} referenced in {rel_desc}",
                     "tags": ["edge"],
                     "probe": {
                         "type": "dns_doh",
