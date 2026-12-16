@@ -48,6 +48,11 @@ Persistent AI agents accumulate context rot fast. A hostname changes, a cron sch
 - Teams already managing all docs and configs through full GitOps/Terraform + an enterprise CMDB.
 - Non-operational notes that do not map to verifiable live system state.
 
+### Scope and practical limits
+
+- **Keep assertions tight on high-value invariants:** `canoncheck` reduces toil when scoped to concrete operational facts (active routes, ports, cron counts, TLS/DNS/headers, critical job contracts, `last_verified` TTLs, and temporary `retired:` tombstones during migrations). Avoid writing brittle regex assertions against casual prose.
+- **Concrete factual drift, not subtle semantic drift:** Deterministic probes reliably catch the exact operational breaks (wrong hostname, old schedule, stale model ID, lingering retired URI) at 0 tokens when clean. It does not invoke an LLM to detect nuanced conceptual contradictions in prose.
+
 ---
 
 ## What you get
