@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 import shutil
 from datetime import date
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from .models import CanonConfig, ConfigError, DoctorCheck, FactOutcome, Finding, RunReport
 from .probes import _resolve_ssh_binary, run_probe
@@ -11,8 +12,29 @@ from .security import build_http_opener, redact_secrets
 from .stores import build_store
 from .stores.base import KnowledgeStore
 from .stores.http_search import HTTP_SEARCH_PRESETS, HttpSearchStore
+from .stores.markdown import parse_iso_date
 from .stores.openviking import OpenVikingStore
 from .stores.sqlite_store import SqliteQueryStore
+
+
+def _load_streaks(state_path: Path | None) -> dict[str, int]:
+    if state_path is None or not state_path.is_file():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        streaks = data.get("streaks") if isinstance(data, dict) else None
+        if isinstance(streaks, dict):
+            return {str(k): int(v) for k, v in streaks.items() if isinstance(v, int)}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def _save_streaks(state_path: Path, streaks: dict[str, int]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_suffix(state_path.suffix + ".tmp")
+    tmp.write_text(json.dumps({"streaks": streaks}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(state_path)
 
 
 def run_audit(
@@ -23,7 +45,12 @@ def run_audit(
     retired_only: bool = False,
     today: date | None = None,
     store_instances: Mapping[str, KnowledgeStore] | None = None,
+    state_path: Path | None = None,
+    extra_acks: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> RunReport:
+    run_today = today or date.today()
+    prev_streaks = _load_streaks(state_path)
+    next_streaks = dict(prev_streaks)
     selected_store_names = (
         tuple(store_filter) if store_filter else tuple(config.stores.keys())
     )
@@ -50,6 +77,7 @@ def run_audit(
         selected_facts = tuple(f for f in config.facts if f.id in wanted)
 
     raw_findings: list[Finding] = []
+    suppressed_raw: list[Finding] = []
     outcomes: list[FactOutcome] = []
     if not retired_only and not fact_filter:
         for sname in selected_store_names:
@@ -86,7 +114,6 @@ def run_audit(
                     message=fact_note,
                 )
                 fact_findings.append(f_err)
-                raw_findings.append(f_err)
             else:
                 fact_live = probe_res.value
                 for assertion in fact.assertions:
@@ -96,7 +123,6 @@ def run_audit(
                         fact.id, probe_res.value, assertion
                     )
                     fact_findings.extend(res)
-                    raw_findings.extend(res)
 
         for retired in fact.retired:
             for sname in retired.sweep_stores:
@@ -104,17 +130,90 @@ def run_audit(
                     continue
                 res = stores[sname].sweep_retired(fact.id, retired)
                 fact_findings.extend(res)
-                raw_findings.extend(res)
 
+        soft_items = [f for f in fact_findings if f.code == "SOFT_SKIP"]
         real_fact_findings = [f for f in fact_findings if f.code != "SOFT_SKIP"]
-        if any(f.code == "PROBE_ERROR" for f in real_fact_findings):
-            status = "error"
-        elif real_fact_findings:
-            status = "drift"
-        elif fact_soft_skip:
-            status = "soft_skip"
+        raw_findings.extend(soft_items)
+
+        # Check time-boxed risk acceptance (YAML or external runtime acks).
+        ack_until_raw = fact.accepted_until
+        ack_reason = fact.accepted_reason
+        if extra_acks and fact.id in extra_acks:
+            ack_entry = extra_acks[fact.id]
+            ext_until = str(ack_entry.get("accepted_until") or "").strip()
+            if ext_until:
+                ack_until_raw = ext_until
+                ack_reason = str(ack_entry.get("reason") or ack_reason).strip()
+
+        ack_date = parse_iso_date(ack_until_raw) if ack_until_raw else None
+        is_accepted_active = ack_date is not None and run_today <= ack_date
+        is_accepted_expired = ack_date is not None and run_today > ack_date
+
+        # Update flapping debounce streak when state_path is enabled.
+        if real_fact_findings:
+            new_streak = prev_streaks.get(fact.id, 0) + 1
+            next_streaks[fact.id] = new_streak
         else:
-            status = "ok"
+            new_streak = 0
+            next_streaks[fact.id] = 0
+
+        is_debounced = (
+            bool(real_fact_findings)
+            and state_path is not None
+            and fact.min_consecutive_failures > 1
+            and new_streak < fact.min_consecutive_failures
+        )
+
+        if real_fact_findings and is_accepted_active and ack_date is not None:
+            reason_note = f" ({ack_reason})" if ack_reason else ""
+            for f in real_fact_findings:
+                suppressed_raw.append(
+                    Finding(
+                        code="ACCEPTED_RISK",
+                        fact_id=f.fact_id,
+                        store=f.store,
+                        target=f.target,
+                        line=f.line,
+                        message=f"Accepted until {ack_date.isoformat()}{reason_note}: {f.message}",
+                        live_value=f.live_value,
+                        observed_value=f.observed_value,
+                        retire_uri=f.retire_uri,
+                    )
+                )
+            status = "accepted"
+            fact_note = f"accepted until {ack_date.isoformat()}"
+            active_count = 0
+        elif is_debounced:
+            for f in real_fact_findings:
+                suppressed_raw.append(
+                    Finding(
+                        code="DEBOUNCED",
+                        fact_id=f.fact_id,
+                        store=f.store,
+                        target=f.target,
+                        line=f.line,
+                        message=f"Debounced ({new_streak}/{fact.min_consecutive_failures}): {f.message}",
+                        live_value=f.live_value,
+                        observed_value=f.observed_value,
+                        retire_uri=f.retire_uri,
+                    )
+                )
+            status = "debounced"
+            fact_note = f"streak {new_streak}/{fact.min_consecutive_failures}"
+            active_count = 0
+        else:
+            if real_fact_findings and is_accepted_expired and ack_date is not None:
+                fact_note = f"acceptance expired {ack_date.isoformat()}"
+            raw_findings.extend(real_fact_findings)
+            active_count = len(real_fact_findings)
+            if any(f.code == "PROBE_ERROR" for f in real_fact_findings):
+                status = "error"
+            elif real_fact_findings:
+                status = "drift"
+            elif fact_soft_skip or soft_items:
+                status = "soft_skip"
+            else:
+                status = "ok"
 
         safe_live = (
             redact_secrets(fact_live)
@@ -130,22 +229,29 @@ def run_audit(
                 probe_type=probe_type,
                 status=status,
                 live_value=safe_live,
-                finding_count=len(real_fact_findings),
+                finding_count=active_count,
                 note=safe_note,
             )
         )
 
+    if state_path is not None and not retired_only:
+        _save_streaks(state_path, next_streaks)
+
     findings_map: dict[tuple[str, str, str, str, int, str, str], Finding] = {}
     skips_map: dict[tuple[str, str, str, str, int, str, str], Finding] = {}
+    supp_map: dict[tuple[str, str, str, str, int, str, str], Finding] = {}
     for item in raw_findings:
         dedupe_key = (*item.sort_key(), item.message)
         if item.code == "SOFT_SKIP":
             skips_map[dedupe_key] = item
         else:
             findings_map[dedupe_key] = item
+    for item in suppressed_raw:
+        supp_map[(*item.sort_key(), item.message)] = item
 
     findings = tuple(sorted(findings_map.values(), key=lambda f: f.sort_key()))
     soft_skips = tuple(sorted(skips_map.values(), key=lambda f: f.sort_key()))
+    suppressed = tuple(sorted(supp_map.values(), key=lambda f: f.sort_key()))
 
     return RunReport(
         findings=findings,
@@ -153,6 +259,7 @@ def run_audit(
         facts_checked=len(selected_facts),
         stores_checked=tuple(sorted(selected_store_names)),
         outcomes=tuple(outcomes),
+        suppressed=suppressed,
     )
 
 

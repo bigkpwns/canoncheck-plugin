@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Sequence
 
+from . import __version__
 from .models import CanonConfig, DoctorCheck, Finding, RunReport
 from .security import redact_secrets
 
@@ -38,6 +39,8 @@ def format_text(
             )
             for skip in report.soft_skips:
                 lines.append(_format_finding_line(skip, redact=redact))
+            for supp in report.suppressed:
+                lines.append(_format_finding_line(supp, redact=redact))
         return "\n".join(lines) + "\n"
 
     lines = [f"DRIFT_FOUND count={len(report.findings)}"]
@@ -50,6 +53,9 @@ def format_text(
     if verbose and report.soft_skips:
         for skip in report.soft_skips:
             lines.append(_format_finding_line(skip, redact=redact))
+    if verbose and report.suppressed:
+        for supp in report.suppressed:
+            lines.append(_format_finding_line(supp, redact=redact))
     return "\n".join(lines) + "\n"
 
 
@@ -64,8 +70,82 @@ def format_json(report: RunReport, *, redact: bool = True) -> str:
         "verify_commands": verify_cmds,
         "findings": [f.to_dict() for f in report.findings],
         "soft_skips": [s.to_dict() for s in report.soft_skips],
+        "suppressed": [s.to_dict() for s in report.suppressed],
     }
     raw = json.dumps(payload, indent=2, sort_keys=True)
+    return (redact_secrets(raw) if redact else raw) + "\n"
+
+
+def _escape_gh_prop(val: str) -> str:
+    return val.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(":", "%3A").replace(",", "%2C")
+
+
+def _escape_gh_msg(val: str) -> str:
+    return val.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def format_github(report: RunReport, *, redact: bool = True) -> str:
+    if report.is_clean:
+        return ""
+    lines: list[str] = []
+    for f in report.findings:
+        msg = redact_secrets(f.message) if redact else f.message
+        if f.live_value is not None or f.observed_value is not None:
+            extra = []
+            if f.live_value is not None:
+                extra.append(f"live={redact_secrets(f.live_value) if redact else f.live_value}")
+            if f.observed_value is not None:
+                extra.append(f"observed={redact_secrets(f.observed_value) if redact else f.observed_value}")
+            msg = f"{msg} ({', '.join(extra)})"
+        props = [f"title={_escape_gh_prop(f'[{f.code}] {f.fact_id}')}"]
+        if f.target and not f.target.startswith(("viking://", "http://", "https://", "query:")):
+            props.append(f"file={_escape_gh_prop(f.target)}")
+        if f.line is not None:
+            props.append(f"line={f.line}")
+        lines.append(f"::error {','.join(props)}::{_escape_gh_msg(msg)}")
+    return "\n".join(lines) + "\n"
+
+
+def format_sarif(report: RunReport, *, redact: bool = True) -> str:
+    rules_seen: dict[str, dict[str, object]] = {}
+    results: list[dict[str, object]] = []
+    for f in report.findings:
+        rules_seen.setdefault(
+            f.code,
+            {"id": f.code, "shortDescription": {"text": f.code}},
+        )
+        msg = redact_secrets(f.message) if redact else f.message
+        location: dict[str, object] = {
+            "physicalLocation": {
+                "artifactLocation": {"uri": f.target},
+                **({"region": {"startLine": f.line}} if f.line is not None else {}),
+            }
+        }
+        results.append(
+            {
+                "ruleId": f.code,
+                "level": "error",
+                "message": {"text": f"[{f.fact_id} @ {f.store}] {msg}"},
+                "locations": [location],
+            }
+        )
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "canoncheck",
+                        "version": __version__,
+                        "rules": [rules_seen[k] for k in sorted(rules_seen)],
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+    raw = json.dumps(sarif, indent=2, sort_keys=True)
     return (redact_secrets(raw) if redact else raw) + "\n"
 
 

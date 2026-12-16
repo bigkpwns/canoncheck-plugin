@@ -8,8 +8,17 @@ from typing import Sequence
 from . import __version__
 from .config import load_config
 from .engine import run_audit, run_doctor
-from .formatters import format_diff, format_doctor, format_json, format_list, format_text
+from .formatters import (
+    format_diff,
+    format_doctor,
+    format_github,
+    format_json,
+    format_list,
+    format_sarif,
+    format_text,
+)
 from .models import CanonCheckError
+from .suggest import suggest_config
 
 _STARTER_CONFIG = """version: 1
 
@@ -91,8 +100,19 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--fact", action="append", default=[], help="Restrict to fact id (repeatable)")
     run_p.add_argument("--store", action="append", default=[], help="Restrict to store name (repeatable)")
     run_p.add_argument("-q", "--quiet", action="store_true", help="Emit nothing on clean run")
-    run_p.add_argument("-v", "--verbose", action="store_true", help="Include summary and soft skips")
-    run_p.add_argument("--json", action="store_true", help="Emit JSON reconciliation manifest")
+    run_p.add_argument("-v", "--verbose", action="store_true", help="Include summary, skips, and suppressed")
+    run_p.add_argument("--json", action="store_true", help="Shorthand for --format json")
+    run_p.add_argument(
+        "--format",
+        choices=["text", "json", "github", "sarif"],
+        default="text",
+        help="Output format (default: text)",
+    )
+    run_p.add_argument(
+        "--state",
+        default=None,
+        help="Optional local JSON state file for min_consecutive_failures flapping debounce",
+    )
     run_p.add_argument(
         "--monitor",
         action="store_true",
@@ -121,6 +141,11 @@ def _build_parser() -> argparse.ArgumentParser:
     doc_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
     doc_p.add_argument("--json", action="store_true", help="Emit JSON output")
 
+    sug_p = sub.add_parser("suggest", help="Scan a docs/vault directory and emit starter YAML assertions")
+    sug_p.add_argument("directory", help="Directory to scan read-only")
+    sug_p.add_argument("-o", "--output", default=None, help="Optional file path to write YAML")
+    sug_p.add_argument("--force", action="store_true", help="Overwrite existing output file")
+
     init_p = sub.add_parser("init", help="Write a starter canoncheck.yaml")
     init_p.add_argument("-o", "--output", default="canoncheck.yaml", help="Destination YAML path")
     init_p.add_argument("--force", action="store_true", help="Overwrite existing file")
@@ -141,6 +166,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(_STARTER_CONFIG, encoding="utf-8", newline="\n")
         print(f"Wrote starter config to {dest}")
+        return 0
+
+    if args.command == "suggest":
+        try:
+            suggested = suggest_config(args.directory)
+        except (CanonCheckError, ValueError) as exc:
+            print(f"canoncheck: {exc}", file=sys.stderr)
+            return 2
+        if args.output:
+            dest = Path(args.output)
+            if dest.exists() and not args.force:
+                print(f"canoncheck: '{dest}' already exists (pass --force to overwrite)", file=sys.stderr)
+                return 2
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(suggested, encoding="utf-8", newline="\n")
+            print(f"Wrote suggested config to {dest}")
+        else:
+            sys.stdout.write(suggested)
         return 0
 
     try:
@@ -169,27 +212,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             monitor_mode = False
             verbose = False
+            fmt = "json" if args.json else "text"
         else:
+            state_path = Path(args.state).expanduser() if args.state else None
             report = run_audit(
                 config,
                 fact_filter=args.fact or None,
                 store_filter=args.store or None,
+                state_path=state_path,
             )
             monitor_mode = bool(args.monitor)
             verbose = bool(args.verbose)
+            fmt = "json" if args.json else str(args.format)
     except CanonCheckError as exc:
         print(f"canoncheck: {exc}", file=sys.stderr)
         return 2
 
-    if args.json:
-        sys.stdout.write(format_json(report, redact=config.settings.redact_secrets))
+    redact = config.settings.redact_secrets
+    if fmt == "json":
+        sys.stdout.write(format_json(report, redact=redact))
+    elif fmt == "github":
+        sys.stdout.write(format_github(report, redact=redact))
+    elif fmt == "sarif":
+        sys.stdout.write(format_sarif(report, redact=redact))
     else:
         sys.stdout.write(
             format_text(
                 report,
                 quiet=bool(args.quiet),
                 verbose=verbose,
-                redact=config.settings.redact_secrets,
+                redact=redact,
             )
         )
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,7 @@ import yaml
 
 PLUGIN_NAME = "canoncheck"
 DEFAULT_CONFIG_NAME = "canoncheck.yaml"
+DEFAULT_ACKS_NAME = "canoncheck-acks.json"
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -138,3 +141,62 @@ def resolve_session_cwd() -> Path | None:
         return Path(raw) if raw else None
     except Exception:
         return None
+
+
+def acks_path(*, hermes_home: Path | None = None) -> Path:
+    return (hermes_home or get_hermes_home()) / DEFAULT_ACKS_NAME
+
+
+def load_acks(*, hermes_home: Path | None = None) -> dict[str, dict[str, str]]:
+    p = acks_path(hermes_home=hermes_home)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    acks = data.get("acks") if isinstance(data, dict) else None
+    if not isinstance(acks, dict):
+        return {}
+    return {
+        str(k): {
+            "accepted_until": str(v.get("accepted_until", "")),
+            "reason": str(v.get("reason", "")),
+        }
+        for k, v in acks.items()
+        if isinstance(v, dict) and v.get("accepted_until")
+    }
+
+
+def save_ack(
+    fact_id: str,
+    days: int,
+    reason: str = "",
+    *,
+    hermes_home: Path | None = None,
+    today: date | None = None,
+) -> str:
+    if days < 1 or days > 365:
+        raise ValueError("Ack duration must be between 1 and 365 days")
+    until = ((today or date.today()) + timedelta(days=days)).isoformat()
+    p = acks_path(hermes_home=hermes_home)
+    acks = load_acks(hermes_home=hermes_home)
+    acks[fact_id] = {"accepted_until": until, "reason": reason.strip()}
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"acks": acks}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(p)
+    return until
+
+
+def remove_ack(fact_id: str, *, hermes_home: Path | None = None) -> bool:
+    p = acks_path(hermes_home=hermes_home)
+    acks = load_acks(hermes_home=hermes_home)
+    if fact_id not in acks:
+        return False
+    del acks[fact_id]
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"acks": acks}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(p)
+    return True

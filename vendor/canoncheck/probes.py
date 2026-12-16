@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import ssl
 import subprocess
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -504,6 +506,181 @@ def _probe_tls_cert(probe: dict[str, Any], settings: AuditSettings) -> ProbeResu
     )
 
 
+_DOH_ENDPOINTS: dict[str, str] = {
+    "cloudflare": "https://cloudflare-dns.com/dns-query",
+    "google": "https://dns.google/resolve",
+}
+
+
+def _probe_dns_doh(probe: dict[str, Any], settings: AuditSettings) -> ProbeResult:
+    name = str(probe.get("name", "")).strip().rstrip(".")
+    if not name:
+        return ProbeResult(ok=False, error="dns_doh probe requires 'name'")
+    rtype = str(probe.get("record_type", "TXT")).strip().upper()
+    provider = str(probe.get("provider", "cloudflare")).strip().lower()
+    endpoint = str(probe.get("endpoint") or _DOH_ENDPOINTS.get(provider, "")).strip()
+    if not endpoint.startswith("https://"):
+        return ProbeResult(ok=False, error=f"dns_doh requires https:// endpoint (provider={provider})")
+
+    timeout = float(probe.get("timeout", settings.default_timeout_seconds))
+    reachability = str(probe.get("reachability", "required")).strip().lower()
+    qs = urllib.parse.urlencode({"name": name, "type": rtype})
+    url = f"{endpoint}?{qs}"
+    req = urllib.request.Request(
+        url,
+        headers={"Accept": "application/dns-json", "User-Agent": "canoncheck/0.1"},
+        method="GET",
+    )
+    opener = build_http_opener(url, bypass_proxy=probe.get("bypass_proxy"))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read(_MAX_HTTP_BYTES).decode("utf-8", errors="replace")
+        data = json.loads(body)
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        if reachability == "soft":
+            return ProbeResult(ok=True, soft_skipped=True, error=f"Soft-unreachable DoH for {name}: {exc}")
+        return ProbeResult(ok=False, error=f"DoH query failed for {name} ({rtype}): {exc}")
+
+    answers = data.get("Answer") if isinstance(data, dict) else None
+    values = [
+        str(a.get("data", "")).strip().strip('"')
+        for a in (answers if isinstance(answers, list) else [])
+        if isinstance(a, dict) and a.get("data") is not None
+    ]
+    if not values:
+        return ProbeResult(ok=False, error=f"No {rtype} DNS records returned for {name}")
+
+    expect = probe.get("expect_contains")
+    if expect is not None:
+        needle = str(expect)
+        if not any(needle.lower() in v.lower() for v in values):
+            return ProbeResult(
+                ok=False,
+                error=f"{rtype} record for {name} missing expected substring '{needle}'",
+            )
+    joined = "; ".join(sorted(values))
+    return ProbeResult(ok=True, value=joined, raw=values)
+
+
+def _probe_http_headers(probe: dict[str, Any], settings: AuditSettings) -> ProbeResult:
+    url = str(probe.get("url", "")).strip()
+    if not url.startswith(("http://", "https://")):
+        return ProbeResult(ok=False, error="http_headers probe requires http:// or https:// url")
+    timeout = float(probe.get("timeout", settings.default_timeout_seconds))
+    reachability = str(probe.get("reachability", "required")).strip().lower()
+    opener = build_http_opener(url, bypass_proxy=probe.get("bypass_proxy"))
+
+    def _fetch(method: str) -> dict[str, str]:
+        req = urllib.request.Request(url, headers={"User-Agent": "canoncheck/0.1"}, method=method)
+        with opener.open(req, timeout=timeout) as resp:
+            return {k.lower(): v for k, v in resp.headers.items()}
+
+    try:
+        headers = _fetch(str(probe.get("method", "HEAD")).upper())
+    except urllib.error.HTTPError as exc:
+        if exc.code == 405:
+            try:
+                headers = _fetch("GET")
+            except Exception as exc2:
+                return ProbeResult(ok=False, error=f"HTTP headers check failed for {url}: {exc2}")
+        else:
+            headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if reachability == "soft":
+            return ProbeResult(ok=True, soft_skipped=True, error=f"Soft-unreachable {url}: {exc}")
+        return ProbeResult(ok=False, error=f"HTTP headers request failed for {url}: {exc}")
+
+    missing: list[str] = []
+    for req_hdr in probe.get("require_headers") or []:
+        key = str(req_hdr).strip().lower()
+        if key and key not in headers:
+            missing.append(key)
+
+    mismatched: list[str] = []
+    expect_map = probe.get("expect_headers") or {}
+    if isinstance(expect_map, dict):
+        for k, want in expect_map.items():
+            key = str(k).strip().lower()
+            actual = headers.get(key)
+            if actual is None:
+                missing.append(key)
+            elif str(want).lower() not in actual.lower():
+                mismatched.append(f"{key} missing '{want}'")
+
+    problems = [*(f"missing {m}" for m in sorted(set(missing))), *mismatched]
+    if problems:
+        return ProbeResult(ok=False, error=f"Header policy failed for {url}: {'; '.join(problems)}")
+    return ProbeResult(ok=True, value="ok", raw=headers)
+
+
+def _probe_file_hash(probe: dict[str, Any], settings: AuditSettings) -> ProbeResult:
+    raw_path = probe.get("path")
+    if not raw_path:
+        return ProbeResult(ok=False, error="file_hash probe requires 'path'")
+    fpath = Path(str(raw_path))
+    if not fpath.is_file():
+        return ProbeResult(ok=False, error=f"File not found: {fpath}")
+    try:
+        if fpath.stat().st_size > settings.max_file_bytes:
+            return ProbeResult(ok=False, error=f"File exceeds size limit: {fpath}")
+        h = hashlib.sha256()
+        with fpath.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        digest = h.hexdigest()
+    except OSError as exc:
+        return ProbeResult(ok=False, error=f"Hash read error: {exc}")
+
+    expected = probe.get("expected_sha256")
+    if expected is not None and digest.lower() != str(expected).strip().lower():
+        return ProbeResult(
+            ok=False,
+            error=f"SHA-256 mismatch for {fpath.name}: got {digest[:16]}..., want {str(expected).strip()[:16]}...",
+        )
+    return ProbeResult(ok=True, value=digest, raw=digest)
+
+
+def _probe_markdown_value(probe: dict[str, Any], settings: AuditSettings) -> ProbeResult:
+    raw_path = probe.get("path")
+    pattern = probe.get("pattern")
+    if not raw_path or not pattern:
+        return ProbeResult(ok=False, error="markdown_value probe requires 'path' and 'pattern'")
+    fpath = Path(str(raw_path))
+    if not fpath.is_file():
+        return ProbeResult(ok=False, error=f"Markdown source not found: {fpath}")
+    try:
+        if fpath.stat().st_size > settings.max_file_bytes:
+            return ProbeResult(ok=False, error=f"Markdown source exceeds size limit: {fpath}")
+        text = fpath.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return ProbeResult(ok=False, error=f"Read error: {exc}")
+
+    # Local import to avoid circular module dependency at top-level.
+    from .stores.markdown import iter_active_lines
+
+    ex_sections = settings.exclude_sections
+    extra = probe.get("exclude_sections")
+    if isinstance(extra, list):
+        ex_sections = tuple(dict.fromkeys((*ex_sections, *(str(x) for x in extra))))
+    rx = re.compile(str(pattern))
+    matches: list[str] = []
+    for _, line in iter_active_lines(text, ex_sections):
+        m = rx.search(line)
+        if not m:
+            continue
+        val = (
+            m.group("value")
+            if "value" in m.groupdict()
+            else m.group(1) if m.groups() else m.group(0)
+        ).strip()
+        matches.append(val)
+    if not matches:
+        return ProbeResult(ok=False, error=f"Pattern not found in active sections of {fpath.name}")
+    mode = str(probe.get("match_mode", "first")).strip().lower()
+    chosen = matches[-1] if mode == "last" else matches[0]
+    return ProbeResult(ok=True, value=chosen, raw=matches)
+
+
 def run_probe(probe: dict[str, Any] | None, settings: AuditSettings) -> ProbeResult:
     if probe is None:
         return ProbeResult(ok=True, value=None)
@@ -515,8 +692,16 @@ def run_probe(probe: dict[str, Any] | None, settings: AuditSettings) -> ProbeRes
         return _probe_file_value(probe, settings)
     if ptype == "file_exists":
         return _probe_file_exists(probe)
+    if ptype == "file_hash":
+        return _probe_file_hash(probe, settings)
+    if ptype == "markdown_value":
+        return _probe_markdown_value(probe, settings)
     if ptype in {"http_json", "http_status"}:
         return _probe_http(probe, settings)
+    if ptype == "http_headers":
+        return _probe_http_headers(probe, settings)
+    if ptype == "dns_doh":
+        return _probe_dns_doh(probe, settings)
     if ptype == "command":
         return _probe_command(probe, settings)
     if ptype == "ssh_command":

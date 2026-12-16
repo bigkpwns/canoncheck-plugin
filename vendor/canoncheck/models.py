@@ -72,6 +72,9 @@ class FactSpec:
     probe: dict[str, Any] | None
     assertions: tuple[StoreAssertion, ...] = ()
     retired: tuple[RetiredSpec, ...] = ()
+    accepted_until: str | None = None
+    accepted_reason: str = ""
+    min_consecutive_failures: int = 1
 
 
 @dataclass(frozen=True)
@@ -179,6 +182,7 @@ class RunReport:
     facts_checked: int
     stores_checked: tuple[str, ...]
     outcomes: tuple[FactOutcome, ...] = ()
+    suppressed: tuple[Finding, ...] = ()
 
     @property
     def is_clean(self) -> bool:

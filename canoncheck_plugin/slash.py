@@ -1,7 +1,8 @@
-"""Gateway slash command `/canoncheck` (0 LLM tokens, returns text directly)."""
+"""Gateway slash command `/canoncheck` (0 LLM tokens when clean, optional reconcile handoff)."""
 
 from __future__ import annotations
 
+import re
 import shlex
 from typing import Any, Callable
 
@@ -9,37 +10,77 @@ from . import runtime
 
 USAGE = (
     "Usage:\n"
-    "  /canoncheck                  Run read-only drift audit\n"
-    "  /canoncheck verbose          Include checked summary and soft skips\n"
-    "  /canoncheck diff             Render live vs. store status table\n"
-    "  /canoncheck list             List configured stores, facts, and tombstones\n"
-    "  /canoncheck doctor           Validate config, stores, SSH, and OpenViking\n"
-    "  /canoncheck json             Return structured JSON reconciliation manifest\n"
-    "  /canoncheck verify <fact_id> Run read-only retired-value sweep for one fact\n"
-    "  /canoncheck help             Show this help"
+    "  /canoncheck                        Run read-only drift audit (0 tokens)\n"
+    "  /canoncheck verbose                Include summary, soft skips, and accepted risks\n"
+    "  /canoncheck diff                   Render live vs. store status table\n"
+    "  /canoncheck list                   List configured stores, facts, and tombstones\n"
+    "  /canoncheck doctor                 Validate config, stores, SSH, and OpenViking\n"
+    "  /canoncheck json                   Return structured JSON reconciliation manifest\n"
+    "  /canoncheck reconcile              0-token audit; queue agent reconciliation only on drift\n"
+    "  /canoncheck verify <fact_id>       Read-only retired-value sweep for one fact\n"
+    "  /canoncheck ack <id> <Nd> [reason] Accept drift on <id> for N days (1-365)\n"
+    "  /canoncheck unack <id>             Remove an active acceptance\n"
+    "  /canoncheck acks                   List active risk acceptances\n"
+    "  /canoncheck help                   Show this help"
 )
+
+_DAYS_PAT = re.compile(r"^(\d+)d?$", re.IGNORECASE)
 
 
 def make_handler(ctx: Any = None) -> Callable[..., str]:
-    del ctx
-
-    def canoncheck_command(raw_args: str = "", **kwargs: Any) -> str:
+    def canoncheck_command(
+        raw_args: str = "",
+        session_key: str = "",
+        **kwargs: Any,
+    ) -> str:
         del kwargs
-        return handle(raw_args)
+        return handle(raw_args, ctx=ctx, session_key=session_key)
 
     return canoncheck_command
 
 
-def handle(raw_args: str = "") -> str:
+def handle(raw_args: str = "", *, ctx: Any = None, session_key: str = "") -> str:
     try:
         tokens = shlex.split(raw_args or "")
     except ValueError:
         tokens = (raw_args or "").split()
 
+    if tokens and tokens[0].lower() == "ack":
+        if len(tokens) < 3:
+            return "Usage: /canoncheck ack <fact_id> <days> [reason]"
+        fact_id = tokens[1].strip()
+        dm = _DAYS_PAT.match(tokens[2].strip())
+        if not dm:
+            return "Invalid duration; pass days like `14` or `14d`."
+        days = int(dm.group(1))
+        reason = " ".join(tokens[3:]).strip()
+        try:
+            until = runtime.save_ack(fact_id, days, reason)
+            suffix = f" ({reason})" if reason else ""
+            return f"Accepted `{fact_id}` until {until}{suffix}."
+        except ValueError as exc:
+            return f"canoncheck error: {exc}"
+
+    if tokens and tokens[0].lower() == "unack":
+        if len(tokens) < 2:
+            return "Usage: /canoncheck unack <fact_id>"
+        removed = runtime.remove_ack(tokens[1].strip())
+        return f"Removed ack for `{tokens[1].strip()}`." if removed else f"No active ack for `{tokens[1].strip()}`."
+
+    if tokens and tokens[0].lower() == "acks":
+        acks = runtime.load_acks()
+        if not acks:
+            return "No active risk acceptances."
+        lines = ["Active risk acceptances:"]
+        for fid, info in sorted(acks.items()):
+            reason = f" ({info['reason']})" if info.get("reason") else ""
+            lines.append(f"- {fid}: until {info['accepted_until']}{reason}")
+        return "\n".join(lines)
+
     mode = "run"
     verbose = False
     as_json = False
-    fact_id: str | None = None
+    fact_id_target: str | None = None
     explicit_cfg: str | None = None
 
     i = 0
@@ -52,13 +93,13 @@ def handle(raw_args: str = "") -> str:
             verbose = True
         elif low in {"json", "--json"}:
             as_json = True
-        elif low in {"diff", "list", "doctor"}:
+        elif low in {"diff", "list", "doctor", "reconcile"}:
             mode = low
         elif low in {"verify", "verify-retire"}:
             mode = "verify"
             if i + 1 >= len(tokens):
                 return "Missing <fact_id>.\n" + USAGE
-            fact_id = tokens[i + 1]
+            fact_id_target = tokens[i + 1]
             i += 1
         elif low in {"-c", "--config"}:
             if i + 1 >= len(tokens):
@@ -88,6 +129,7 @@ def handle(raw_args: str = "") -> str:
             cwd=runtime.resolve_session_cwd(),
         )
         config = load_config(cfg_path)
+        acks = runtime.load_acks()
 
         if mode == "list":
             body = format_list(config, as_json=as_json).strip()
@@ -97,14 +139,30 @@ def handle(raw_args: str = "") -> str:
             body = format_doctor(checks, as_json=as_json).strip()
             return f"```json\n{body}\n```" if as_json else body
         if mode == "diff":
-            report = run_audit(config)
+            report = run_audit(config, extra_acks=acks)
             body = format_diff(report, redact=config.settings.redact_secrets).strip()
             return f"```\n{body}\n```"
+        if mode == "reconcile":
+            report = run_audit(config, extra_acks=acks)
+            if report.is_clean:
+                return "CANON_OK"
+            manifest = format_json(report, redact=config.settings.redact_secrets).strip()
+            inject_fn = getattr(ctx, "inject_message", None)
+            if callable(inject_fn) and session_key:
+                prompt = (
+                    "Load the `canoncheck:canoncheck` skill and reconcile only the drift findings "
+                    "below. Preserve dated history and mixed-content OpenViking entities, then "
+                    "verify clean state with `canoncheck_run` / `canoncheck_verify_retire`.\n\n"
+                    f"```json\n{manifest}\n```"
+                )
+                inject_fn(prompt, role="user", session_key=session_key)
+                return f"Drift detected ({len(report.findings)} finding(s)); queued reconciliation turn."
+            return f"Drift detected ({len(report.findings)} finding(s)). Reconciliation manifest:\n```json\n{manifest}\n```"
 
-        if mode == "verify" and fact_id:
-            report = run_audit(config, fact_filter=[fact_id], retired_only=True)
+        if mode == "verify" and fact_id_target:
+            report = run_audit(config, fact_filter=[fact_id_target], retired_only=True)
         else:
-            report = run_audit(config)
+            report = run_audit(config, extra_acks=acks)
 
         if as_json:
             body = format_json(report, redact=config.settings.redact_secrets).strip()

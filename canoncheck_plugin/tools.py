@@ -45,6 +45,7 @@ def handle_run(params: dict[str, Any] | None = None, **kwargs: Any) -> str:
             config,
             fact_filter=_as_str_list(args.get("fact_ids")),
             store_filter=_as_str_list(args.get("stores")),
+            extra_acks=runtime.load_acks(),
         )
         raw = json.loads(format_json(report, redact=config.settings.redact_secrets))
         raw["ok"] = True

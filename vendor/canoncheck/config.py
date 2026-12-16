@@ -208,6 +208,16 @@ def load_config(path: str | Path, *, env: dict[str, str] | None = None) -> Canon
                 )
             )
 
+        accepted_until = (
+            str(item["accepted_until"]).strip()
+            if item.get("accepted_until") is not None
+            else None
+        )
+        accepted_reason = str(item.get("accepted_reason", "") or "").strip()
+        min_fail = int(item.get("min_consecutive_failures", 1))
+        if min_fail < 1:
+            raise ConfigError(f"Fact '{fact_id}' min_consecutive_failures must be >= 1")
+
         facts.append(
             FactSpec(
                 id=fact_id,
@@ -215,6 +225,9 @@ def load_config(path: str | Path, *, env: dict[str, str] | None = None) -> Canon
                 probe=probe,
                 assertions=tuple(assertions),
                 retired=tuple(retired),
+                accepted_until=accepted_until,
+                accepted_reason=accepted_reason,
+                min_consecutive_failures=min_fail,
             )
         )
 

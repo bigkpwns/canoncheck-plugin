@@ -122,13 +122,17 @@ Then add your Obsidian/Markdown runbooks, live probes, and `retired:` tombstones
 ### In any chat (0 LLM tokens)
 
 ```text
-/canoncheck                  # CANON_OK or compact drift list + RETIRE_URIS
-/canoncheck verbose          # includes checked summary and soft-skipped offline hosts
-/canoncheck diff             # live vs. store status table
-/canoncheck list             # configured stores, facts, probes, and tombstone counts
-/canoncheck doctor           # config, store paths, OpenViking status, and SSH binary check
-/canoncheck json             # full JSON reconciliation manifest
-/canoncheck verify <fact_id> # read-only sweep confirming tombstones are gone
+/canoncheck                        # CANON_OK or compact drift list + RETIRE_URIS (0 tokens)
+/canoncheck verbose                # includes summary, soft skips, and accepted risks
+/canoncheck diff                   # live vs. store status table
+/canoncheck list                   # configured stores, facts, probes, and tombstone counts
+/canoncheck doctor                 # config, store paths, OpenViking status, and SSH binary check
+/canoncheck json                   # full JSON reconciliation manifest
+/canoncheck reconcile              # 0-token audit; queues agent reconciliation only on drift
+/canoncheck ack <id> <14d> [why]   # time-boxed risk acceptance (auto-expires)
+/canoncheck unack <id>             # clear an active acceptance
+/canoncheck acks                   # list active acceptances
+/canoncheck verify <fact_id>       # read-only sweep confirming tombstones are gone
 ```
 
 ### Example outputs
@@ -210,7 +214,11 @@ Note that `canoncheck_verify_retire` and `/canoncheck verify` are **strictly rea
 |---|---|
 | `file_value` | JSON (`json_path`, `json_count_where`, `json_all_match`), YAML (`yaml_path`), TOML (`toml_path`), or `regex` |
 | `file_exists` | Required binaries, configs, or scripts exist on disk |
+| `file_hash` | SHA-256 baseline check on critical configs or scripts |
+| `markdown_value` | Canonical Markdown doc section as source of truth for downstream stores |
 | `http_json` / `http_status` | Proxy-free localhost/LAN HTTP GET (`json_path` or `contains_id`) |
+| `http_headers` | Verifies security headers (`HSTS`, `CSP`, `X-Content-Type-Options`, etc.) |
+| `dns_doh` | DNS-over-HTTPS JSON query (`TXT`/`DMARC`/`SPF`/`CAA`/`A`) |
 | `tcp_port` | IPv4-pinned TCP socket check (`expect_open: true \| false`, `reachability: soft`) |
 | `tls_cert` | TLS chain verification + `min_days_valid` certificate expiry check |
 | `command` | Argv-only local subprocess (`shell=False`) with optional `json_path`/`regex` |
@@ -221,24 +229,14 @@ Note that `canoncheck_verify_retire` and `/canoncheck verify` are **strictly rea
 
 ## 0-token scheduled monitoring (`monitor_script`)
 
-Pair `canoncheck` with a Hermes `monitor_script` cron job so healthy runs cost zero LLM tokens and drift wakes an agent with the bundled `canoncheck:canoncheck` skill:
-
-```python
-# ~/.hermes/scripts/canoncheck_monitor.py
-import subprocess, sys
-proc = subprocess.run(["hermes", "canoncheck", "run", "--monitor"], check=False)
-sys.exit(proc.returncode)
-```
+Run the built-in helper to write `$HERMES_HOME/scripts/canoncheck_monitor.py` and preview (or apply with `--apply`) the hash-gated Hermes cron job:
 
 ```bash
-hermes cron create "10 7 * * *" \
-  "Run canoncheck_run, reconcile only flagged items per canoncheck:canoncheck, and verify CANON_OK." \
-  --name "canoncheck drift audit" \
-  --monitor-script canoncheck_monitor.py \
-  --skill canoncheck:canoncheck \
-  --deliver telegram \
-  --timezone America/Chicago
+hermes canoncheck setup-cron --schedule "10 7 * * *" --timezone America/Chicago --deliver telegram
+hermes canoncheck setup-cron --apply   # create the cron job immediately
 ```
+
+You can also run `hermes canoncheck suggest ./vault` to auto-generate starter YAML assertions from an existing Obsidian vault or docs tree.
 
 ---
 

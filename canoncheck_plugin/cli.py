@@ -1,12 +1,41 @@
-"""Hermes CLI subcommand `hermes canoncheck {run,diff,list,doctor,verify-retire,init}`."""
+"""Hermes CLI subcommand `hermes canoncheck {run,diff,list,doctor,verify-retire,suggest,init,setup-cron}`."""
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 from . import onboarding, runtime
+
+_MONITOR_WRAPPER = '''#!/usr/bin/env python3
+"""Deterministic 0-token monitor_script wrapper for `hermes canoncheck`."""
+from __future__ import annotations
+
+import subprocess
+import sys
+
+
+def main() -> int:
+    proc = subprocess.run(
+        ["hermes", "canoncheck", "run", "--monitor"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        shell=False,
+    )
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
 
 
 def setup_parser(parser: Any) -> None:
@@ -17,8 +46,15 @@ def setup_parser(parser: Any) -> None:
     run_p.add_argument("--fact", action="append", default=[], help="Restrict to fact id (repeatable)")
     run_p.add_argument("--store", action="append", default=[], help="Restrict to store name (repeatable)")
     run_p.add_argument("-q", "--quiet", action="store_true", help="Emit nothing on clean run")
-    run_p.add_argument("-v", "--verbose", action="store_true", help="Include summary and soft skips")
-    run_p.add_argument("--json", action="store_true", help="Emit JSON reconciliation manifest")
+    run_p.add_argument("-v", "--verbose", action="store_true", help="Include summary, skips, and acks")
+    run_p.add_argument("--json", action="store_true", help="Shorthand for --format json")
+    run_p.add_argument(
+        "--format",
+        choices=["text", "json", "github", "sarif"],
+        default="text",
+        help="Output format (default: text)",
+    )
+    run_p.add_argument("--state", default=None, help="Optional JSON state file for flapping debounce")
     run_p.add_argument(
         "--monitor",
         action="store_true",
@@ -47,6 +83,11 @@ def setup_parser(parser: Any) -> None:
     ret_p.add_argument("-q", "--quiet", action="store_true", help="Emit nothing when clean")
     ret_p.add_argument("--json", action="store_true", help="Emit JSON output")
 
+    sug_p = sub.add_parser("suggest", help="Scan a docs/vault directory and emit starter YAML assertions")
+    sug_p.add_argument("directory", help="Directory to scan read-only")
+    sug_p.add_argument("-o", "--output", default=None, help="Optional file path to write YAML")
+    sug_p.add_argument("--force", action="store_true", help="Overwrite existing output file")
+
     init_p = sub.add_parser("init", help="Write a starter canoncheck.yaml in HERMES_HOME")
     init_p.add_argument("-o", "--output", default=None, help="Destination YAML path")
     init_p.add_argument(
@@ -56,14 +97,73 @@ def setup_parser(parser: Any) -> None:
     )
     init_p.add_argument("--force", action="store_true", help="Overwrite existing file")
 
+    cron_p = sub.add_parser(
+        "setup-cron",
+        help="Write a 0-token monitor_script wrapper and print/apply the Hermes cron job",
+    )
+    cron_p.add_argument("--schedule", default="10 7 * * *", help="Cron expression (default: 10 7 * * *)")
+    cron_p.add_argument("--timezone", default="America/Chicago", help="IANA timezone")
+    cron_p.add_argument("--deliver", default="telegram", help="Hermes cron delivery target")
+    cron_p.add_argument("--name", default="canoncheck drift audit", help="Cron job name")
+    cron_p.add_argument("--apply", action="store_true", help="Also run `hermes cron create` immediately")
+    cron_p.add_argument("--force", action="store_true", help="Overwrite existing monitor wrapper")
+
     parser.set_defaults(func=handle)
+
+
+def _handle_setup_cron(args: Any) -> int:
+    home = runtime.get_hermes_home()
+    script_name = "canoncheck_monitor.py"
+    script_path = home / "scripts" / script_name
+    if script_path.exists() and not getattr(args, "force", False):
+        print(f"Monitor script already exists: {script_path} (pass --force to overwrite)")
+    else:
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text(_MONITOR_WRAPPER, encoding="utf-8", newline="\n")
+        print(f"Wrote 0-token monitor wrapper to {script_path}")
+
+    prompt = (
+        "Run canoncheck_run, reconcile only flagged items per canoncheck:canoncheck "
+        "(preserve dated history and mixed OpenViking entities), and re-run canoncheck_run "
+        "to confirm CANON_OK."
+    )
+    cmd = [
+        "hermes",
+        "cron",
+        "create",
+        args.schedule,
+        prompt,
+        "--name",
+        args.name,
+        "--monitor-script",
+        script_name,
+        "--skill",
+        "canoncheck:canoncheck",
+        "--deliver",
+        args.deliver,
+        "--timezone",
+        args.timezone,
+        "--catch-up",
+        "on",
+        "--grace-minutes",
+        "360",
+    ]
+    if not getattr(args, "apply", False):
+        print("Dry run (pass --apply to create the cron job). Command:")
+        print("  " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
+        return 0
+    proc = subprocess.run(cmd, check=False, shell=False)
+    return proc.returncode
 
 
 def handle(args: Any) -> int:
     subcmd = getattr(args, "canoncheck_command", None)
     if not subcmd:
-        print("usage: hermes canoncheck {run,diff,list,doctor,verify-retire,init} [options]")
+        print("usage: hermes canoncheck {run,diff,list,doctor,verify-retire,suggest,init,setup-cron}")
         return 0
+
+    if subcmd == "setup-cron":
+        return _handle_setup_cron(args)
 
     if subcmd == "init" and getattr(args, "hermes", False):
         home = runtime.get_hermes_home()
@@ -90,6 +190,14 @@ def handle(args: Any) -> int:
     except runtime.CoreLibraryMissingError as exc:
         print(f"canoncheck: {exc}", file=sys.stderr)
         return 2
+
+    if subcmd == "suggest":
+        cli_argv = ["suggest", args.directory]
+        if getattr(args, "output", None):
+            cli_argv.extend(["-o", args.output])
+        if getattr(args, "force", False):
+            cli_argv.append("--force")
+        return core_main(cli_argv)
 
     if subcmd == "init":
         out_path = (
@@ -146,6 +254,10 @@ def handle(args: Any) -> int:
         cli_argv.append("--verbose")
     if getattr(args, "json", False):
         cli_argv.append("--json")
+    elif getattr(args, "format", "text") != "text":
+        cli_argv.extend(["--format", args.format])
+    if getattr(args, "state", None):
+        cli_argv.extend(["--state", args.state])
     if getattr(args, "monitor", False):
         cli_argv.append("--monitor")
     return core_main(cli_argv)

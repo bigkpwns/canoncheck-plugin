@@ -296,3 +296,53 @@ def test_hermes_onboarding_detects_other_memory_providers(
     assert parser.parse_args(["run", "-c", str(home / "canoncheck.yaml")]).func(
         parser.parse_args(["run", "-c", str(home / "canoncheck.yaml")])
     ) == 0
+
+
+def test_slash_reconcile_ack_unack_and_setup_cron(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile_home, mem = _make_profile_fixture(tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: profile_home)
+
+    injected: list[dict[str, Any]] = []
+
+    class _CtxWithInject:
+        def inject_message(self, content: str, *, role: str = "user", session_key: str = "") -> None:
+            injected.append({"content": content, "role": role, "session_key": session_key})
+
+    ctx = _CtxWithInject()
+    # Clean reconcile does NOT inject a model turn (0 tokens)
+    assert slash.handle("reconcile", ctx=ctx, session_key="sess-1") == "CANON_OK"
+    assert len(injected) == 0
+
+    # Introduce drift -> reconcile injects bounded JSON manifest
+    mem.write_text("Endpoint: http://127.0.0.1:12434\nStale: old.lan:12434\n", encoding="utf-8")
+    msg = slash.handle("reconcile", ctx=ctx, session_key="sess-1")
+    assert "queued reconciliation turn" in msg
+    assert len(injected) == 1
+    assert "canoncheck:canoncheck" in injected[0]["content"]
+
+    # Time-boxed /canoncheck ack suppresses the drift
+    ack_msg = slash.handle("ack host.endpoint 14d scheduled cutover")
+    assert "Accepted `host.endpoint` until" in ack_msg
+    assert "host.endpoint" in slash.handle("acks")
+    assert slash.handle("") == "CANON_OK"
+    assert "ACCEPTED_RISK" in slash.handle("verbose")
+
+    # Unack restores drift detection
+    assert "Removed ack" in slash.handle("unack host.endpoint")
+    assert "DRIFT_FOUND" in slash.handle("")
+
+    # setup-cron dry run + suggest CLI
+    parser = argparse.ArgumentParser(prog="hermes canoncheck")
+    plugin_cli.setup_parser(parser)
+    capsys.readouterr()
+    cron_args = parser.parse_args(["setup-cron"])
+    assert cron_args.func(cron_args) == 0
+    assert (profile_home / "scripts" / "canoncheck_monitor.py").is_file()
+    assert "Dry run" in capsys.readouterr().out
+
+    sug_args = parser.parse_args(["suggest", str(profile_home / "docs")])
+    assert sug_args.func(sug_args) == 0
+    assert "doc.host.freshness" in capsys.readouterr().out

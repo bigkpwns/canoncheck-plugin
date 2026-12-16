@@ -44,8 +44,8 @@ def register(ctx) -> None:
     ctx.register_command(
         "canoncheck",
         slash.make_handler(ctx),
-        description="Run 0-token canoncheck drift audit (no model turn)",
-        args_hint="[verbose | diff | list | doctor | json | verify <fact-id> | help]",
+        description="Run 0-token canoncheck drift audit, ack, or reconcile",
+        args_hint="[verbose | diff | list | doctor | json | reconcile | ack <id> <Nd> | verify <id> | help]",
     )
     ctx.register_cli_command(
         name="canoncheck",
@@ -54,7 +54,7 @@ def register(ctx) -> None:
         handler_fn=cli.handle,
         description=(
             "Run deterministic drift checks across Obsidian, SKILL.md, flat memory, "
-            "and OpenViking: `hermes canoncheck {run,diff,list,doctor,verify-retire,init}`."
+            "and OpenViking: `hermes canoncheck {run,diff,list,doctor,verify-retire,suggest,init,setup-cron}`."
         ),
     )
     if SKILL_MD.is_file():
