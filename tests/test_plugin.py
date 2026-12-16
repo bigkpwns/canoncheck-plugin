@@ -251,6 +251,31 @@ def test_hermes_auto_onboarding_zero_secrets_and_runnable(
     assert run_args.func(run_args) == 0
     assert capsys.readouterr().out == "CANON_OK\n"
 
+    # Richer discovery: sibling AGY store, HTTPS OpenViking TLS guard, critical cron, and MEMORY.md endpoints
+    from canoncheck_plugin import onboarding
+
+    fake_user = tmp_path / "fake_user"
+    (fake_user / ".gemini" / "config" / "skills").mkdir(parents=True)
+    (fake_user / ".gemini" / "config" / "mcp_config.json").write_text("{}", encoding="utf-8")
+    ov_conf.write_text(json.dumps({"url": "https://ov.myhomelab.org", "api_key": "ov-secret-999"}), encoding="utf-8")
+    (home / "memories" / "MEMORY.md").write_text(
+        "# Memory\nWebhook 127.0.0.1:8644, Tailscale 100.64.5.9:12434, Blog https://blog.myhomelab.org\n",
+        encoding="utf-8",
+    )
+    (home / "cron" / "jobs.json").write_text(
+        json.dumps({"jobs": [{"id": "bk1", "name": "nightly backup", "enabled": True, "timezone": "America/Chicago"}]}),
+        encoding="utf-8",
+    )
+    rich_yaml = onboarding.generate_hermes_config(home, user_home=fake_user)
+    assert "ov-secret-999" not in rich_yaml
+    assert "agy_skills:" in rich_yaml
+    assert "agy.core_files" in rich_yaml
+    assert "edge.tls_openviking" in rich_yaml
+    assert "edge.tls_blog_myhomelab_org" in rich_yaml
+    assert "hermes.cron.nightly_backup" in rich_yaml
+    assert "fleet.port_127_0_0_1_8644" in rich_yaml
+    assert "fleet.port_100_64_5_9_12434" in rich_yaml
+
 
 @pytest.mark.parametrize(
     ("provider", "extra_yaml", "expected_store_type"),

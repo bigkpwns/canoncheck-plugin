@@ -1,0 +1,12 @@
+{
+  "canoncheck-drift": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "canoncheck run --offline --quiet --monitor --format antigravity",
+        "timeout": 5
+      }
+    ]
+  }
+}

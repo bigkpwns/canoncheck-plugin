@@ -15,6 +15,72 @@ from .stores.markdown import is_excluded_path, iter_active_lines, parse_frontmat
 
 _LOCAL_URL_PAT = re.compile(r"https?://(?:127\.0\.0\.1|localhost):(\d{2,5})(?:/[^\s)`'\"]*)?")
 _LAN_HOSTPORT_PAT = re.compile(r"\b([a-zA-Z0-9_-]+\.lan):(\d{2,5})\b")
+_PRIVATE_IP_PORT_PAT = re.compile(
+    r"\b((?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[0-1])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}):(\d{2,5})\b"
+)
+_HTTPS_HOST_PAT = re.compile(r"https://([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9-]{2,})+)")
+_SSH_CMD_PAT = re.compile(
+    r"\bssh(?:\s+-[46AaCfGgKkMNnqsTtVvXxYy]+|\s+-[a-zA-Z]\s+\S+)*\s+((?:[a-zA-Z0-9._-]+@)?(?:[a-zA-Z0-9_-]+\.lan|(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[0-1])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}))\b"
+)
+_IGNORED_PUBLIC_DOMAINS = frozenset(
+    {
+        "example.com",
+        "example.org",
+        "example.net",
+        "example.test",
+        "github.com",
+        "raw.githubusercontent.com",
+        "api.github.com",
+        "gitlab.com",
+        "pypi.org",
+        "npmjs.com",
+        "registry.npmjs.org",
+        "nodejs.org",
+        "python.org",
+        "docs.python.org",
+        "developer.mozilla.org",
+        "cloudflare.com",
+        "developers.cloudflare.com",
+        "letsencrypt.org",
+        "anthropic.com",
+        "openai.com",
+        "google.com",
+        "developers.google.com",
+        "cloud.google.com",
+        "hermesagent.com",
+        "w3.org",
+        "ietf.org",
+        "schema.org",
+        "json-schema.org",
+        "shields.io",
+        "img.shields.io",
+        "youtube.com",
+        "youtu.be",
+        "linkedin.com",
+        "reddit.com",
+        "wikipedia.org",
+        "en.wikipedia.org",
+        "x.com",
+        "twitter.com",
+        "npmjs.org",
+        "docker.com",
+        "hub.docker.com",
+        "tailscale.com",
+    }
+)
+
+
+def _is_candidate_public_domain(host: str) -> bool:
+    h = host.lower().strip(".")
+    if not h or "." not in h or h.endswith((".lan", ".local", ".internal", ".test", ".invalid", ".localhost")):
+        return False
+    if h in _IGNORED_PUBLIC_DOMAINS:
+        return False
+    if any(h.endswith(f".{d}") for d in _IGNORED_PUBLIC_DOMAINS):
+        return False
+    if re.fullmatch(r"\d+(?:\.\d+){3}", h):
+        return False
+    return True
 
 
 def _slug(text: str) -> str:
@@ -40,6 +106,9 @@ def suggest_config(target_dir: str | Path, *, settings: AuditSettings | None = N
     seen_skills = False
     local_ports: dict[int, str] = {}
     lan_targets: dict[tuple[str, int], str] = {}
+    private_targets: dict[tuple[str, int], str] = {}
+    https_domains: dict[str, str] = {}
+    ssh_targets: dict[str, str] = {}
 
     for cur_root, dirs, files in os.walk(root):
         cur_path = Path(cur_root)
@@ -77,6 +146,7 @@ def suggest_config(target_dir: str | Path, *, settings: AuditSettings | None = N
                         {
                             "id": fid,
                             "description": f"Verify freshness of {rel}",
+                            "tags": ["docs"],
                             "probe": None,
                             "stores": [
                                 {
@@ -98,6 +168,19 @@ def suggest_config(target_dir: str | Path, *, settings: AuditSettings | None = N
                     port = int(m.group(2))
                     if 1 <= port <= 65535 and (host, port) not in lan_targets:
                         lan_targets[(host, port)] = rel
+                for m in _PRIVATE_IP_PORT_PAT.finditer(line):
+                    host = m.group(1)
+                    port = int(m.group(2))
+                    if 1 <= port <= 65535 and (host, port) not in private_targets:
+                        private_targets[(host, port)] = rel
+                for m in _HTTPS_HOST_PAT.finditer(line):
+                    host = m.group(1).lower()
+                    if _is_candidate_public_domain(host) and host not in https_domains:
+                        https_domains[host] = rel
+                for m in _SSH_CMD_PAT.finditer(line):
+                    target = m.group(1).strip()
+                    if target and target not in ssh_targets:
+                        ssh_targets[target] = rel
 
     if seen_skills:
         stores["skills"] = {
@@ -114,6 +197,7 @@ def suggest_config(target_dir: str | Path, *, settings: AuditSettings | None = N
                 {
                     "id": fid,
                     "description": f"Local service port {port} referenced in {rel}",
+                    "tags": ["fleet"],
                     "probe": {
                         "type": "tcp_port",
                         "host": "127.0.0.1",
@@ -133,11 +217,93 @@ def suggest_config(target_dir: str | Path, *, settings: AuditSettings | None = N
                 {
                     "id": fid,
                     "description": f"LAN endpoint {host}:{port} referenced in {rel}",
+                    "tags": ["fleet"],
                     "probe": {
                         "type": "tcp_port",
                         "host": host,
                         "port": port,
                         "expect_open": True,
+                        "ipv4_only": True,
+                        "reachability": "soft",
+                    },
+                    "stores": [],
+                }
+            )
+
+    for (host, port), rel in sorted(private_targets.items())[:8]:
+        fid = f"net.{_slug(host)}_{port}"
+        if fid not in seen_ids:
+            seen_ids.add(fid)
+            facts.append(
+                {
+                    "id": fid,
+                    "description": f"Private/VPN endpoint {host}:{port} referenced in {rel}",
+                    "tags": ["fleet"],
+                    "probe": {
+                        "type": "tcp_port",
+                        "host": host,
+                        "port": port,
+                        "expect_open": True,
+                        "ipv4_only": True,
+                        "reachability": "soft",
+                    },
+                    "stores": [],
+                }
+            )
+
+    for target, rel in sorted(ssh_targets.items())[:6]:
+        fid = f"ssh.{_slug(target)}"
+        if fid not in seen_ids:
+            seen_ids.add(fid)
+            facts.append(
+                {
+                    "id": fid,
+                    "description": f"SSH reachability for {target} referenced in {rel}",
+                    "tags": ["fleet"],
+                    "probe": {
+                        "type": "ssh_command",
+                        "hosts": [target],
+                        "ipv4_only": True,
+                        "reachability": "soft",
+                        "cmd": "hostname",
+                    },
+                    "stores": [],
+                }
+            )
+
+    for host, rel in sorted(https_domains.items())[:6]:
+        tls_id = f"edge.tls_{_slug(host)}"
+        if tls_id not in seen_ids:
+            seen_ids.add(tls_id)
+            facts.append(
+                {
+                    "id": tls_id,
+                    "description": f"TLS certificate validity for {host} referenced in {rel} (tune min_days_valid for short-lived certs)",
+                    "tags": ["edge", "security"],
+                    "probe": {
+                        "type": "tls_cert",
+                        "host": host,
+                        "port": 443,
+                        "min_days_valid": 14,
+                        "ipv4_only": True,
+                        "reachability": "soft",
+                    },
+                    "stores": [],
+                }
+            )
+        dns_id = f"edge.dns_{_slug(host)}"
+        if dns_id not in seen_ids:
+            seen_ids.add(dns_id)
+            facts.append(
+                {
+                    "id": dns_id,
+                    "description": f"Public DoH A record resolves for {host} referenced in {rel}",
+                    "tags": ["edge"],
+                    "probe": {
+                        "type": "dns_doh",
+                        "name": host,
+                        "record_type": "A",
+                        "provider": "cloudflare",
                         "reachability": "soft",
                     },
                     "stores": [],
@@ -157,6 +323,6 @@ def suggest_config(target_dir: str | Path, *, settings: AuditSettings | None = N
     }
     header = (
         f"# Suggested starter config generated by `canoncheck suggest` (0-token scan of {root.name}).\n"
-        "# Review, trim, and add retired tombstones before enabling in cron.\n"
+        "# Review, trim to the 5-15 invariants that matter, tune min_days_valid for short-lived certs, and add retired tombstones.\n"
     )
     return header + yaml.safe_dump(payload, sort_keys=False)
