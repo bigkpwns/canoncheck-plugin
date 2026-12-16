@@ -11,7 +11,7 @@
 [![Mode](https://img.shields.io/badge/Mode-Read--Only_%C2%B7_0_Hooks-F4F6FA?style=flat-square&labelColor=0D1117)](#security-and-footprint)
 [![License](https://img.shields.io/badge/License-MIT-94A3B8?style=flat-square&labelColor=0D1117)](LICENSE)
 
-[Install](#install) · [Quickstart](#quickstart) · [Commands & Tools](#commands-and-tools) · [Memory Providers](#supported-stores-and-probes) · [Settings](#settings) · [Security](#security-and-footprint)
+[Who This Is For](#who-this-is-for) · [Install](#install) · [Quickstart](#quickstart) · [Commands & Tools](#commands-and-tools) · [Memory Providers](#supported-stores-and-probes) · [Settings](#settings) · [Security](#security-and-footprint)
 
 </div>
 
@@ -30,6 +30,23 @@ Persistent AI agents accumulate context rot fast. A hostname changes, a cron sch
 
 > [!IMPORTANT]
 > This is a **Hermes Agent plugin** (`requires_hermes: ">=0.21.1"`, `manifest_version: 2`). It ships alongside the standalone, zero-Hermes-dependency [`canoncheck`](https://github.com/bigkpwns/canoncheck) CLI library so non-Hermes users (Claude Code, Antigravity, Codex, CI/CD) can run the same engine independently.
+
+---
+
+## Who this is for
+
+`canoncheck` is built for Hermes users whose agents operate across **real hosts, configs, and multiple memory stores**:
+
+- **Hermes + multi-store memory setups:** Users pairing Obsidian/Markdown runbooks, `SKILL.md` trees, `MEMORY.md`, and an external memory provider (OpenViking, Mem0, Supermemory, Hindsight, or Holographic) who want deterministic contradiction checks and verified fact retirement.
+- **Homelab and local-AI operators:** Multi-host Windows/Linux fleets running local inference (`llama-swap`, `llama.cpp`, Ollama), scheduled cron fleets, and mobile laptops on LAN/VPN (`reachability: soft`).
+- **Solo / founding security engineers and small IT/MSP teams:** Enforcing runbook freshness (`last_verified` TTLs), JSON control baselines (`json_all_match`), TLS expiry windows, forbidden-port checks (`expect_open: false`), and decommissioned-host tombstones without a heavy GRC/CMDB stack.
+- **Dual-agent workflows:** Running Hermes as an autonomous ops daemon alongside an interactive engineering agent (Antigravity, Claude Code, Codex) where stale memory in one store silently breaks the other.
+
+### When you probably do not need it
+
+- Stateless or purely conversational Hermes usage with no persistent docs or external memory.
+- Teams already managing all docs and configs through full GitOps/Terraform + an enterprise CMDB.
+- Non-operational notes that do not map to verifiable live system state.
 
 ---
 
