@@ -52,6 +52,7 @@ Persistent AI agents accumulate context rot fast. A hostname changes, a cron sch
 
 - **Keep assertions tight on high-value invariants:** `canoncheck` reduces toil when scoped to concrete operational facts (active routes, ports, cron counts, TLS/DNS/headers, critical job contracts, `last_verified` TTLs, and temporary `retired:` tombstones during migrations). Avoid writing brittle regex assertions against casual prose.
 - **Concrete factual drift, not subtle semantic drift:** Deterministic probes reliably catch the exact operational breaks (wrong hostname, old schedule, stale model ID, lingering retired URI) at 0 tokens when clean. It does not invoke an LLM to detect nuanced conceptual contradictions in prose.
+- **Live-tested vs. mock-tested adapters:** `markdown`/`obsidian`, `skills`, `flat_memory`, `repo_refs`, `openviking`, and Hermes cron/slash/tool flows are verified against live setups. `mem0`, `supermemory`, `hindsight`, and `holographic`/`sqlite_query` presets are currently verified against local mock HTTP/SQLite unit tests; real-world bug reports are welcome.
 
 ---
 
@@ -113,10 +114,11 @@ hermes canoncheck diff
 ```
 
 `init --hermes` auto-detects:
-- `$HERMES_HOME/skills` (`skills` store)
-- `$HERMES_HOME/memories/MEMORY.md` (`flat_memory` store)
-- `$HERMES_HOME/cron/jobs.json` (enabled cron timezone invariant)
-- Active `memory.provider` from `config.yaml` (`openviking`, `mem0`, `supermemory`, `hindsight`, or `holographic` local SQLite)
+- `$HERMES_HOME/skills` (`skills` store) and `$HERMES_HOME/memories/MEMORY.md` (`flat_memory` store)
+- Sibling Antigravity (`~/.gemini/config/skills` + core config files) and Claude Code (`~/.claude/CLAUDE.md`) setups when present
+- `$HERMES_HOME/cron/jobs.json` (enabled cron timezone invariant + up to 3 critical backup/security/health/update/canoncheck cron contracts)
+- Active `memory.provider` from `config.yaml` (`openviking`, `mem0`, `supermemory`, `hindsight`, or `holographic` local SQLite), plus a soft TLS cert guard when it uses a custom HTTPS domain
+- Local/LAN/Tailscale service ports and self-hosted HTTPS domains referenced in `MEMORY.md` (with `min_days_valid: 2` so short-lived 6-day Let's Encrypt certs pass out of the box)
 
 Then add your Obsidian/Markdown runbooks, live probes, and `retired:` tombstones to `$HERMES_HOME/canoncheck.yaml`.
 
@@ -212,6 +214,7 @@ Note that `canoncheck_verify_retire` and `/canoncheck verify` are **strictly rea
 | `markdown` / `obsidian` | Frontmatter TTL (`last_verified`), `match_mode: first \| any \| all`, inline ```` ```canoncheck ```` blocks, `## History` / `40_Archive` exclusion |
 | `skills` | `SKILL.md` trees, retired token sweeps, optional relative-link check (`check_broken_refs`) |
 | `flat_memory` | `MEMORY.md`, `USER.md`, `AGENTS.md`, `CLAUDE.md` |
+| `repo_refs` | Audits coding-agent instruction files (`CLAUDE.md`, `AGENTS.md`, `README.md`, repo `SKILL.md`) against live repo paths, declared scripts/tasks, and `.env.example` keys |
 | `openviking` | First-class REST (`/api/v1/search/find` + `level == 2` `/api/v1/content/read`), `ovcli.conf` + env vars, `/memories/events/` exclusion, exact `retire_uris` |
 | `http_search` + presets `mem0`, `supermemory`, `hindsight` | Declarative zero-SDK REST JSON search with env-var auth, nested chunk flattening, and `exclude_id_substrings` |
 | `sqlite_query` (`sqlite`, `holographic`) | Strict read-only SQLite (`mode=ro`, `PRAGMA query_only = ON`, parameterized `SELECT`/`WITH` only) |
