@@ -9,7 +9,7 @@ from . import cli, schemas, slash, tools
 
 logger = logging.getLogger(__name__)
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 PLUGIN_NAME = "canoncheck"
 SKILL_NAME = "canoncheck"
 # Kept <= 60 chars for Hermes skill listing limits.
