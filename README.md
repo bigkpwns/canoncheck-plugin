@@ -124,8 +124,11 @@ Then add your Obsidian/Markdown runbooks, live probes, and `retired:` tombstones
 ```text
 /canoncheck                        # CANON_OK or compact drift list + RETIRE_URIS (0 tokens)
 /canoncheck verbose                # includes summary, soft skips, and accepted risks
-/canoncheck diff                   # live vs. store status table
-/canoncheck list                   # configured stores, facts, probes, and tombstone counts
+/canoncheck offline                # local-only checks (skips network probes/stores cleanly)
+/canoncheck tag <tag>              # filter audit to facts matching <tag>
+/canoncheck diff                   # live vs. store status table (parallel --workers)
+/canoncheck list                   # configured stores, facts, severities, tags, and tombstones
+/canoncheck validate               # zero-I/O config, regex, and schema preflight
 /canoncheck doctor                 # config, store paths, OpenViking status, and SSH binary check
 /canoncheck json                   # full JSON reconciliation manifest
 /canoncheck reconcile              # 0-token audit; queues agent reconciliation only on drift

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,6 +68,7 @@ class OpenVikingStore(KnowledgeStore):
                 "viking://agent/memories",
             )
         self._cache: dict[str, tuple[list[SemanticHit], str | None]] = {}
+        self._lock = threading.Lock()
 
     @staticmethod
     def _load_connection(raw: dict[str, Any]) -> dict[str, str]:
@@ -172,11 +174,13 @@ class OpenVikingStore(KnowledgeStore):
         return []
 
     def search(self, query: str) -> tuple[list[SemanticHit], str | None]:
-        if query in self._cache:
-            return self._cache[query]
+        with self._lock:
+            if query in self._cache:
+                return self._cache[query]
         if not self.endpoint:
             err = "OpenViking endpoint is not configured"
-            self._cache[query] = ([], err)
+            with self._lock:
+                self._cache[query] = ([], err)
             return [], err
 
         by_uri: dict[str, SemanticHit] = {}
@@ -227,11 +231,13 @@ class OpenVikingStore(KnowledgeStore):
                     by_uri[uri] = SemanticHit(uri=uri, score=score, text=combined)
 
         if not any_succeeded and last_error is not None:
-            self._cache[query] = ([], last_error)
+            with self._lock:
+                self._cache[query] = ([], last_error)
             return [], last_error
 
         hits = sorted(by_uri.values(), key=lambda h: (-h.score, h.uri))
-        self._cache[query] = (hits, None)
+        with self._lock:
+            self._cache[query] = (hits, None)
         return hits, None
 
     def _error_finding(self, fact_id: str, err: str) -> Finding:

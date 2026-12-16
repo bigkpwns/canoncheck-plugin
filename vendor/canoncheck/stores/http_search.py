@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -172,6 +173,7 @@ class HttpSearchStore(KnowledgeStore):
             else ()
         )
         self._cache: dict[str, tuple[list[SearchHit], str | None]] = {}
+        self._lock = threading.Lock()
 
     def _headers(self) -> dict[str, str]:
         h = {
@@ -223,11 +225,13 @@ class HttpSearchStore(KnowledgeStore):
         return hits
 
     def search(self, query: str) -> tuple[list[SearchHit], str | None]:
-        if query in self._cache:
-            return self._cache[query]
+        with self._lock:
+            if query in self._cache:
+                return self._cache[query]
         if not self.endpoint or not self.endpoint.startswith(("http://", "https://")):
             err = f"{self.preset_name} endpoint is missing or invalid"
-            self._cache[query] = ([], err)
+            with self._lock:
+                self._cache[query] = ([], err)
             return [], err
 
         replacements = {"query": query, "user_id": self.user_id}
@@ -250,16 +254,19 @@ class HttpSearchStore(KnowledgeStore):
             parsed = json.loads(raw_body)
         except urllib.error.HTTPError as exc:
             err = f"{self.preset_name} HTTP {exc.code}"
-            self._cache[query] = ([], err)
+            with self._lock:
+                self._cache[query] = ([], err)
             return [], err
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             msg = redact_secrets(str(exc)) if self.settings.redact_secrets else str(exc)
             err = f"{self.preset_name} request failed: {msg}"
-            self._cache[query] = ([], err)
+            with self._lock:
+                self._cache[query] = ([], err)
             return [], err
 
         hits = self._extract_hits(parsed)
-        self._cache[query] = (hits, None)
+        with self._lock:
+            self._cache[query] = (hits, None)
         return hits, None
 
     def _error_finding(self, fact_id: str, err: str) -> Finding:

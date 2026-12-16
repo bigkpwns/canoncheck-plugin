@@ -45,6 +45,16 @@ def setup_parser(parser: Any) -> None:
     run_p.add_argument("-c", "--config", default=None, help="Path to canoncheck YAML config")
     run_p.add_argument("--fact", action="append", default=[], help="Restrict to fact id (repeatable)")
     run_p.add_argument("--store", action="append", default=[], help="Restrict to store name (repeatable)")
+    run_p.add_argument("--tag", action="append", default=[], help="Restrict to fact tag (repeatable)")
+    run_p.add_argument("--workers", type=int, default=4, help="Parallel worker threads (default: 4)")
+    run_p.add_argument("--offline", action="store_true", help="Skip network probes/stores as SOFT_SKIP")
+    run_p.add_argument(
+        "--fail-on",
+        choices=["info", "warn", "error"],
+        default="error",
+        help="Minimum finding severity causing exit code 1 (default: error)",
+    )
+    run_p.add_argument("--receipt", default=None, help="Write SHA-256-hashed compliance receipt JSON")
     run_p.add_argument("-q", "--quiet", action="store_true", help="Emit nothing on clean run")
     run_p.add_argument("-v", "--verbose", action="store_true", help="Include summary, skips, and acks")
     run_p.add_argument("--json", action="store_true", help="Shorthand for --format json")
@@ -65,10 +75,18 @@ def setup_parser(parser: Any) -> None:
     diff_p.add_argument("-c", "--config", default=None, help="Path to canoncheck YAML config")
     diff_p.add_argument("--fact", action="append", default=[], help="Restrict to fact id (repeatable)")
     diff_p.add_argument("--store", action="append", default=[], help="Restrict to store name (repeatable)")
+    diff_p.add_argument("--tag", action="append", default=[], help="Restrict to fact tag (repeatable)")
+    diff_p.add_argument("--workers", type=int, default=4, help="Parallel worker threads (default: 4)")
+    diff_p.add_argument("--offline", action="store_true", help="Skip network probes/stores as SOFT_SKIP")
 
     list_p = sub.add_parser("list", help="List configured stores, facts, probes, and tombstones")
     list_p.add_argument("-c", "--config", default=None, help="Path to canoncheck YAML config")
+    list_p.add_argument("--tag", action="append", default=[], help="Restrict to fact tag (repeatable)")
     list_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    val_p = sub.add_parser("validate", help="Static zero-I/O config, regex, and schema preflight")
+    val_p.add_argument("-c", "--config", default=None, help="Path to canoncheck YAML config")
+    val_p.add_argument("--json", action="store_true", help="Emit JSON output")
 
     doc_p = sub.add_parser("doctor", help="Validate config, stores, SSH binary, and OpenViking status")
     doc_p.add_argument("-c", "--config", default=None, help="Path to canoncheck YAML config")
@@ -219,18 +237,30 @@ def handle(args: Any) -> int:
         print(f"canoncheck: {exc}", file=sys.stderr)
         return 2
 
-    if subcmd in {"list", "doctor"}:
+    if subcmd in {"doctor", "validate"}:
         cli_argv = [subcmd, "-c", str(cfg_path)]
         if getattr(args, "json", False):
             cli_argv.append("--json")
         return core_main(cli_argv)
 
+    if subcmd == "list":
+        cli_argv = ["list", "-c", str(cfg_path)]
+        for t in getattr(args, "tag", None) or []:
+            cli_argv.extend(["--tag", t])
+        if getattr(args, "json", False):
+            cli_argv.append("--json")
+        return core_main(cli_argv)
+
     if subcmd == "diff":
-        cli_argv = ["diff", "-c", str(cfg_path)]
+        cli_argv = ["diff", "-c", str(cfg_path), "--workers", str(getattr(args, "workers", 4))]
         for f in getattr(args, "fact", None) or []:
             cli_argv.extend(["--fact", f])
         for s in getattr(args, "store", None) or []:
             cli_argv.extend(["--store", s])
+        for t in getattr(args, "tag", None) or []:
+            cli_argv.extend(["--tag", t])
+        if getattr(args, "offline", False):
+            cli_argv.append("--offline")
         return core_main(cli_argv)
 
     if subcmd == "verify-retire":
@@ -243,11 +273,25 @@ def handle(args: Any) -> int:
             cli_argv.append("--json")
         return core_main(cli_argv)
 
-    cli_argv = ["run", "-c", str(cfg_path)]
+    cli_argv = [
+        "run",
+        "-c",
+        str(cfg_path),
+        "--workers",
+        str(getattr(args, "workers", 4)),
+        "--fail-on",
+        str(getattr(args, "fail_on", "error")),
+    ]
     for f in getattr(args, "fact", None) or []:
         cli_argv.extend(["--fact", f])
     for s in getattr(args, "store", None) or []:
         cli_argv.extend(["--store", s])
+    for t in getattr(args, "tag", None) or []:
+        cli_argv.extend(["--tag", t])
+    if getattr(args, "offline", False):
+        cli_argv.append("--offline")
+    if getattr(args, "receipt", None):
+        cli_argv.extend(["--receipt", args.receipt])
     if getattr(args, "quiet", False):
         cli_argv.append("--quiet")
     if getattr(args, "verbose", False):

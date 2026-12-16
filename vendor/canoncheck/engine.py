@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
-from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .models import CanonConfig, ConfigError, DoctorCheck, FactOutcome, Finding, RunReport
+from . import __version__
+from .models import CanonConfig, ConfigError, DoctorCheck, FactOutcome, FactSpec, Finding, RunReport
 from .probes import _resolve_ssh_binary, run_probe
 from .security import build_http_opener, redact_secrets
 from .stores import build_store
@@ -15,6 +19,22 @@ from .stores.http_search import HTTP_SEARCH_PRESETS, HttpSearchStore
 from .stores.markdown import parse_iso_date
 from .stores.openviking import OpenVikingStore
 from .stores.sqlite_store import SqliteQueryStore
+
+_NETWORK_PROBE_TYPES = {
+    "http_json",
+    "http_status",
+    "http_headers",
+    "dns_doh",
+    "tcp_port",
+    "tls_cert",
+    "ssh_command",
+}
+_NETWORK_STORE_TYPES = {
+    "openviking",
+    "semantic_http",
+    "http_search",
+    *HTTP_SEARCH_PRESETS.keys(),
+}
 
 
 def _load_streaks(state_path: Path | None) -> dict[str, int]:
@@ -42,7 +62,10 @@ def run_audit(
     *,
     fact_filter: Sequence[str] | None = None,
     store_filter: Sequence[str] | None = None,
+    tag_filter: Sequence[str] | None = None,
     retired_only: bool = False,
+    offline: bool = False,
+    workers: int = 4,
     today: date | None = None,
     store_instances: Mapping[str, KnowledgeStore] | None = None,
     state_path: Path | None = None,
@@ -51,6 +74,7 @@ def run_audit(
     run_today = today or date.today()
     prev_streaks = _load_streaks(state_path)
     next_streaks = dict(prev_streaks)
+
     selected_store_names = (
         tuple(store_filter) if store_filter else tuple(config.stores.keys())
     )
@@ -59,12 +83,17 @@ def run_audit(
             raise ConfigError(f"Unknown store in filter: '{sname}'")
 
     stores: dict[str, KnowledgeStore] = {}
+    offline_skipped_stores: set[str] = set()
     for sname in selected_store_names:
+        stype = config.stores[sname].type.strip().lower()
+        if offline and stype in _NETWORK_STORE_TYPES:
+            offline_skipped_stores.add(sname)
+            continue
         if store_instances is not None and sname in store_instances:
             stores[sname] = store_instances[sname]
         else:
             stores[sname] = build_store(
-                config.stores[sname], config.settings, today=today
+                config.stores[sname], config.settings, today=run_today
             )
 
     selected_facts = config.facts
@@ -74,16 +103,34 @@ def run_audit(
         unknown = sorted(wanted - known)
         if unknown:
             raise ConfigError(f"Unknown fact id(s): {', '.join(unknown)}")
-        selected_facts = tuple(f for f in config.facts if f.id in wanted)
+        selected_facts = tuple(f for f in selected_facts if f.id in wanted)
+
+    if tag_filter:
+        wanted_tags = {t.strip().lower() for t in tag_filter if t.strip()}
+        selected_facts = tuple(
+            f for f in selected_facts if wanted_tags.intersection(f.tags)
+        )
 
     raw_findings: list[Finding] = []
     suppressed_raw: list[Finding] = []
-    outcomes: list[FactOutcome] = []
-    if not retired_only and not fact_filter:
-        for sname in selected_store_names:
+    for sname in sorted(offline_skipped_stores):
+        raw_findings.append(
+            Finding(
+                code="SOFT_SKIP",
+                fact_id=f"store:{sname}",
+                store=sname,
+                target=sname,
+                message="Offline mode: skipped network store",
+                severity="info",
+            )
+        )
+    if not retired_only and not fact_filter and not tag_filter:
+        for sname in stores:
             raw_findings.extend(stores[sname].audit_store())
 
-    for fact in selected_facts:
+    def _eval_fact(
+        fact: FactSpec,
+    ) -> tuple[list[Finding], list[Finding], FactOutcome, int]:
         probe_type = str(fact.probe.get("type", "none")) if fact.probe else "retired_only"
         fact_findings: list[Finding] = []
         fact_soft_skip = False
@@ -91,51 +138,72 @@ def run_audit(
         fact_note = ""
 
         if not retired_only:
-            probe_res = run_probe(fact.probe, config.settings)
-            if probe_res.soft_skipped:
+            if offline and fact.probe and probe_type in _NETWORK_PROBE_TYPES:
                 fact_soft_skip = True
-                fact_note = probe_res.error or "Soft-unreachable probe skipped"
-                raw_findings.append(
+                fact_note = f"Offline mode: skipped network probe '{probe_type}'"
+                fact_findings.append(
                     Finding(
                         code="SOFT_SKIP",
                         fact_id=fact.id,
                         store="probe",
                         target=fact.id,
                         message=fact_note,
+                        severity="info",
                     )
                 )
-            elif not probe_res.ok:
-                fact_note = probe_res.error or "Probe failed"
-                f_err = Finding(
-                    code="PROBE_ERROR",
-                    fact_id=fact.id,
-                    store="probe",
-                    target=fact.id,
-                    message=fact_note,
-                )
-                fact_findings.append(f_err)
             else:
-                fact_live = probe_res.value
-                for assertion in fact.assertions:
-                    if assertion.store not in stores:
-                        continue
-                    res = stores[assertion.store].check_assertion(
-                        fact.id, probe_res.value, assertion
+                probe_res = run_probe(fact.probe, config.settings)
+                if probe_res.soft_skipped:
+                    fact_soft_skip = True
+                    fact_note = probe_res.error or "Soft-unreachable probe skipped"
+                    fact_findings.append(
+                        Finding(
+                            code="SOFT_SKIP",
+                            fact_id=fact.id,
+                            store="probe",
+                            target=fact.id,
+                            message=fact_note,
+                            severity="info",
+                        )
                     )
-                    fact_findings.extend(res)
+                elif not probe_res.ok:
+                    fact_note = probe_res.error or "Probe failed"
+                    fact_findings.append(
+                        Finding(
+                            code="PROBE_ERROR",
+                            fact_id=fact.id,
+                            store="probe",
+                            target=fact.id,
+                            message=fact_note,
+                            severity=fact.severity,
+                        )
+                    )
+                else:
+                    fact_live = probe_res.value
+                    for assertion in fact.assertions:
+                        if assertion.store not in stores:
+                            continue
+                        res = stores[assertion.store].check_assertion(
+                            fact.id, probe_res.value, assertion
+                        )
+                        fact_findings.extend(
+                            replace(item, severity=fact.severity) for item in res
+                        )
 
         for retired in fact.retired:
             for sname in retired.sweep_stores:
                 if sname not in stores:
                     continue
                 res = stores[sname].sweep_retired(fact.id, retired)
-                fact_findings.extend(res)
+                fact_findings.extend(
+                    replace(item, severity=fact.severity) for item in res
+                )
 
         soft_items = [f for f in fact_findings if f.code == "SOFT_SKIP"]
         real_fact_findings = [f for f in fact_findings if f.code != "SOFT_SKIP"]
-        raw_findings.extend(soft_items)
+        emitted: list[Finding] = list(soft_items)
+        suppressed: list[Finding] = []
 
-        # Check time-boxed risk acceptance (YAML or external runtime acks).
         ack_until_raw = fact.accepted_until
         ack_reason = fact.accepted_reason
         if extra_acks and fact.id in extra_acks:
@@ -149,14 +217,7 @@ def run_audit(
         is_accepted_active = ack_date is not None and run_today <= ack_date
         is_accepted_expired = ack_date is not None and run_today > ack_date
 
-        # Update flapping debounce streak when state_path is enabled.
-        if real_fact_findings:
-            new_streak = prev_streaks.get(fact.id, 0) + 1
-            next_streaks[fact.id] = new_streak
-        else:
-            new_streak = 0
-            next_streaks[fact.id] = 0
-
+        new_streak = (prev_streaks.get(fact.id, 0) + 1) if real_fact_findings else 0
         is_debounced = (
             bool(real_fact_findings)
             and state_path is not None
@@ -167,7 +228,7 @@ def run_audit(
         if real_fact_findings and is_accepted_active and ack_date is not None:
             reason_note = f" ({ack_reason})" if ack_reason else ""
             for f in real_fact_findings:
-                suppressed_raw.append(
+                suppressed.append(
                     Finding(
                         code="ACCEPTED_RISK",
                         fact_id=f.fact_id,
@@ -178,6 +239,7 @@ def run_audit(
                         live_value=f.live_value,
                         observed_value=f.observed_value,
                         retire_uri=f.retire_uri,
+                        severity="info",
                     )
                 )
             status = "accepted"
@@ -185,7 +247,7 @@ def run_audit(
             active_count = 0
         elif is_debounced:
             for f in real_fact_findings:
-                suppressed_raw.append(
+                suppressed.append(
                     Finding(
                         code="DEBOUNCED",
                         fact_id=f.fact_id,
@@ -196,6 +258,7 @@ def run_audit(
                         live_value=f.live_value,
                         observed_value=f.observed_value,
                         retire_uri=f.retire_uri,
+                        severity="info",
                     )
                 )
             status = "debounced"
@@ -204,7 +267,7 @@ def run_audit(
         else:
             if real_fact_findings and is_accepted_expired and ack_date is not None:
                 fact_note = f"acceptance expired {ack_date.isoformat()}"
-            raw_findings.extend(real_fact_findings)
+            emitted.extend(real_fact_findings)
             active_count = len(real_fact_findings)
             if any(f.code == "PROBE_ERROR" for f in real_fact_findings):
                 status = "error"
@@ -223,16 +286,29 @@ def run_audit(
         safe_note = (
             redact_secrets(fact_note) if fact_note and config.settings.redact_secrets else fact_note
         )
-        outcomes.append(
-            FactOutcome(
-                fact_id=fact.id,
-                probe_type=probe_type,
-                status=status,
-                live_value=safe_live,
-                finding_count=active_count,
-                note=safe_note,
-            )
+        outcome = FactOutcome(
+            fact_id=fact.id,
+            probe_type=probe_type,
+            status=status,
+            live_value=safe_live,
+            finding_count=active_count,
+            note=safe_note,
         )
+        return emitted, suppressed, outcome, new_streak
+
+    max_w = max(1, int(workers))
+    if max_w > 1 and len(selected_facts) > 1:
+        with ThreadPoolExecutor(max_workers=min(max_w, len(selected_facts))) as pool:
+            results = list(pool.map(_eval_fact, selected_facts))
+    else:
+        results = [_eval_fact(fact) for fact in selected_facts]
+
+    outcomes: list[FactOutcome] = []
+    for fact, (emitted, suppressed, outcome, streak) in zip(selected_facts, results):
+        raw_findings.extend(emitted)
+        suppressed_raw.extend(suppressed)
+        outcomes.append(outcome)
+        next_streaks[fact.id] = streak
 
     if state_path is not None and not retired_only:
         _save_streaks(state_path, next_streaks)
@@ -251,16 +327,57 @@ def run_audit(
 
     findings = tuple(sorted(findings_map.values(), key=lambda f: f.sort_key()))
     soft_skips = tuple(sorted(skips_map.values(), key=lambda f: f.sort_key()))
-    suppressed = tuple(sorted(supp_map.values(), key=lambda f: f.sort_key()))
+    suppressed_final = tuple(sorted(supp_map.values(), key=lambda f: f.sort_key()))
 
     return RunReport(
         findings=findings,
         soft_skips=soft_skips,
         facts_checked=len(selected_facts),
-        stores_checked=tuple(sorted(selected_store_names)),
+        stores_checked=tuple(sorted(stores.keys())),
         outcomes=tuple(outcomes),
-        suppressed=suppressed,
+        suppressed=suppressed_final,
     )
+
+
+def write_receipt(
+    config: CanonConfig,
+    report: RunReport,
+    receipt_path: Path,
+    *,
+    timestamp_utc: str | None = None,
+) -> str:
+    """Write a SHA-256-hashed timestamped compliance evidence receipt."""
+    cfg_file = Path(config.config_path)
+    cfg_sha = (
+        hashlib.sha256(cfg_file.read_bytes()).hexdigest() if cfg_file.is_file() else ""
+    )
+    body: dict[str, Any] = {
+        "schema_version": 1,
+        "timestamp_utc": timestamp_utc
+        or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "canoncheck_version": __version__,
+        "config_sha256": cfg_sha,
+        "status": "clean" if report.is_clean else "drift",
+        "count": len(report.findings),
+        "facts_checked": report.facts_checked,
+        "stores_checked": list(report.stores_checked),
+        "outcomes": [o.to_dict() for o in report.outcomes],
+        "findings": [f.to_dict() for f in report.findings],
+        "soft_skips": [s.to_dict() for s in report.soft_skips],
+        "suppressed": [s.to_dict() for s in report.suppressed],
+    }
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    if config.settings.redact_secrets:
+        canonical = redact_secrets(canonical)
+        body = json.loads(canonical)
+    receipt_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    body["receipt_sha256"] = receipt_sha
+
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = receipt_path.with_suffix(receipt_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(receipt_path)
+    return receipt_sha
 
 
 def run_doctor(config: CanonConfig) -> list[DoctorCheck]:

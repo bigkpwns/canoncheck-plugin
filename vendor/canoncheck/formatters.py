@@ -18,7 +18,8 @@ def _format_finding_line(f: Finding, *, redact: bool) -> str:
     if f.retire_uri is not None and f.retire_uri != f.target:
         details.append(f"retire_uri={f.retire_uri}")
     suffix = f" ({', '.join(details)})" if details else ""
-    line = f"- [{f.code}] fact={f.fact_id} store={f.store} target={loc} :: {f.message}{suffix}"
+    code_tag = f.code if f.severity == "error" or f.code in {"SOFT_SKIP", "ACCEPTED_RISK", "DEBOUNCED"} else f"{f.code}/{f.severity.upper()}"
+    line = f"- [{code_tag}] fact={f.fact_id} store={f.store} target={loc} :: {f.message}{suffix}"
     return redact_secrets(line) if redact else line
 
 
@@ -87,6 +88,7 @@ def _escape_gh_msg(val: str) -> str:
 def format_github(report: RunReport, *, redact: bool = True) -> str:
     if report.is_clean:
         return ""
+    gh_levels = {"info": "notice", "warn": "warning", "error": "error"}
     lines: list[str] = []
     for f in report.findings:
         msg = redact_secrets(f.message) if redact else f.message
@@ -102,11 +104,13 @@ def format_github(report: RunReport, *, redact: bool = True) -> str:
             props.append(f"file={_escape_gh_prop(f.target)}")
         if f.line is not None:
             props.append(f"line={f.line}")
-        lines.append(f"::error {','.join(props)}::{_escape_gh_msg(msg)}")
+        level = gh_levels.get(f.severity.lower(), "error")
+        lines.append(f"::{level} {','.join(props)}::{_escape_gh_msg(msg)}")
     return "\n".join(lines) + "\n"
 
 
 def format_sarif(report: RunReport, *, redact: bool = True) -> str:
+    sarif_levels = {"info": "note", "warn": "warning", "error": "error"}
     rules_seen: dict[str, dict[str, object]] = {}
     results: list[dict[str, object]] = []
     for f in report.findings:
@@ -124,7 +128,7 @@ def format_sarif(report: RunReport, *, redact: bool = True) -> str:
         results.append(
             {
                 "ruleId": f.code,
-                "level": "error",
+                "level": sarif_levels.get(f.severity.lower(), "error"),
                 "message": {"text": f"[{f.fact_id} @ {f.store}] {msg}"},
                 "locations": [location],
             }
@@ -186,7 +190,16 @@ def format_diff(report: RunReport, *, redact: bool = True) -> str:
     return redact_secrets(out) if redact else out
 
 
-def format_list(config: CanonConfig, *, as_json: bool = False) -> str:
+def format_list(
+    config: CanonConfig,
+    *,
+    as_json: bool = False,
+    tag_filter: Sequence[str] | None = None,
+) -> str:
+    facts = config.facts
+    if tag_filter:
+        wanted = {t.strip().lower() for t in tag_filter if t.strip()}
+        facts = tuple(f for f in facts if wanted.intersection(f.tags))
     if as_json:
         payload = {
             "config_path": config.config_path,
@@ -198,11 +211,13 @@ def format_list(config: CanonConfig, *, as_json: bool = False) -> str:
                 {
                     "id": f.id,
                     "probe": f.probe.get("type") if f.probe else "retired_only",
+                    "severity": f.severity,
+                    "tags": list(f.tags),
                     "stores": [a.store for a in f.assertions],
                     "retired_count": len(f.retired),
                     "description": f.description,
                 }
-                for f in config.facts
+                for f in facts
             ],
         }
         return json.dumps(payload, indent=2, sort_keys=True) + "\n"
@@ -212,17 +227,19 @@ def format_list(config: CanonConfig, *, as_json: bool = False) -> str:
         (
             f.id,
             str(f.probe.get("type")) if f.probe else "retired_only",
+            f.severity,
+            ",".join(f.tags) or "-",
             ",".join(a.store for a in f.assertions) or "-",
             str(len(f.retired)),
         )
-        for f in config.facts
+        for f in facts
     ]
     parts = [
         f"Stores ({len(store_rows)}):",
         _render_table(("STORE", "TYPE"), store_rows) if store_rows else "(none)",
         "",
         f"Facts ({len(fact_rows)}):",
-        _render_table(("FACT", "PROBE", "STORES", "RETIRED"), fact_rows)
+        _render_table(("FACT", "PROBE", "SEV", "TAGS", "STORES", "RETIRED"), fact_rows)
         if fact_rows
         else "(none)",
     ]

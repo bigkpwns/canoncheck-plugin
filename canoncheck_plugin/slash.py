@@ -12,8 +12,11 @@ USAGE = (
     "Usage:\n"
     "  /canoncheck                        Run read-only drift audit (0 tokens)\n"
     "  /canoncheck verbose                Include summary, soft skips, and accepted risks\n"
+    "  /canoncheck offline                Run local checks only (skip network probes/stores)\n"
+    "  /canoncheck tag <tag>              Filter audit to facts matching <tag>\n"
     "  /canoncheck diff                   Render live vs. store status table\n"
     "  /canoncheck list                   List configured stores, facts, and tombstones\n"
+    "  /canoncheck validate               Zero-I/O config, regex, and schema preflight\n"
     "  /canoncheck doctor                 Validate config, stores, SSH, and OpenViking\n"
     "  /canoncheck json                   Return structured JSON reconciliation manifest\n"
     "  /canoncheck reconcile              0-token audit; queue agent reconciliation only on drift\n"
@@ -80,6 +83,8 @@ def handle(raw_args: str = "", *, ctx: Any = None, session_key: str = "") -> str
     mode = "run"
     verbose = False
     as_json = False
+    offline = False
+    tags: list[str] = []
     fact_id_target: str | None = None
     explicit_cfg: str | None = None
 
@@ -91,10 +96,17 @@ def handle(raw_args: str = "", *, ctx: Any = None, session_key: str = "") -> str
             return USAGE
         if low in {"verbose", "-v", "--verbose"}:
             verbose = True
+        elif low in {"offline", "--offline"}:
+            offline = True
         elif low in {"json", "--json"}:
             as_json = True
-        elif low in {"diff", "list", "doctor", "reconcile"}:
+        elif low in {"diff", "list", "doctor", "reconcile", "validate"}:
             mode = low
+        elif low in {"tag", "--tag"}:
+            if i + 1 >= len(tokens):
+                return "Missing <tag> after tag.\n" + USAGE
+            tags.append(tokens[i + 1])
+            i += 1
         elif low in {"verify", "verify-retire"}:
             mode = "verify"
             if i + 1 >= len(tokens):
@@ -113,7 +125,7 @@ def handle(raw_args: str = "", *, ctx: Any = None, session_key: str = "") -> str
     try:
         settings = runtime.load_plugin_settings()
         runtime.ensure_core_importable(settings=settings)
-        from canoncheck.config import load_config
+        from canoncheck.config import load_config, validate_config
         from canoncheck.engine import run_audit, run_doctor
         from canoncheck.formatters import (
             format_diff,
@@ -131,19 +143,24 @@ def handle(raw_args: str = "", *, ctx: Any = None, session_key: str = "") -> str
         config = load_config(cfg_path)
         acks = runtime.load_acks()
 
+        if mode == "validate":
+            errs = validate_config(config)
+            if not errs:
+                return f"CONFIG_OK ({len(config.stores)} stores, {len(config.facts)} facts)"
+            return "CONFIG_INVALID:\n" + "\n".join(f"- {e}" for e in errs)
         if mode == "list":
-            body = format_list(config, as_json=as_json).strip()
+            body = format_list(config, as_json=as_json, tag_filter=tags or None).strip()
             return f"```json\n{body}\n```" if as_json else f"```\n{body}\n```"
         if mode == "doctor":
             checks = run_doctor(config)
             body = format_doctor(checks, as_json=as_json).strip()
             return f"```json\n{body}\n```" if as_json else body
         if mode == "diff":
-            report = run_audit(config, extra_acks=acks)
+            report = run_audit(config, tag_filter=tags or None, offline=offline, extra_acks=acks)
             body = format_diff(report, redact=config.settings.redact_secrets).strip()
             return f"```\n{body}\n```"
         if mode == "reconcile":
-            report = run_audit(config, extra_acks=acks)
+            report = run_audit(config, tag_filter=tags or None, offline=offline, extra_acks=acks)
             if report.is_clean:
                 return "CANON_OK"
             manifest = format_json(report, redact=config.settings.redact_secrets).strip()
@@ -160,9 +177,13 @@ def handle(raw_args: str = "", *, ctx: Any = None, session_key: str = "") -> str
             return f"Drift detected ({len(report.findings)} finding(s)). Reconciliation manifest:\n```json\n{manifest}\n```"
 
         if mode == "verify" and fact_id_target:
-            report = run_audit(config, fact_filter=[fact_id_target], retired_only=True)
+            report = run_audit(
+                config, fact_filter=[fact_id_target], retired_only=True, offline=offline
+            )
         else:
-            report = run_audit(config, extra_acks=acks)
+            report = run_audit(
+                config, tag_filter=tags or None, offline=offline, extra_acks=acks
+            )
 
         if as_json:
             body = format_json(report, redact=config.settings.redact_secrets).strip()

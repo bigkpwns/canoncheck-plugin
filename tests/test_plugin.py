@@ -346,3 +346,9 @@ def test_slash_reconcile_ack_unack_and_setup_cron(
     sug_args = parser.parse_args(["suggest", str(profile_home / "docs")])
     assert sug_args.func(sug_args) == 0
     assert "doc.host.freshness" in capsys.readouterr().out
+
+    # Zero-I/O validate + offline slash subcommands
+    assert "CONFIG_OK" in slash.handle("validate")
+    assert "DRIFT_FOUND" in slash.handle("offline")
+    val_args = parser.parse_args(["validate"])
+    assert val_args.func(val_args) == 0

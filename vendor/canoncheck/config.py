@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import glob as _glob
 import os
 import re
 from pathlib import Path
@@ -19,6 +20,39 @@ from .models import (
 from .security import validate_path
 
 _ENV_PAT = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+_VALID_SEVERITIES = {"info", "warn", "error"}
+_KNOWN_PROBE_TYPES = {
+    "static",
+    "file_value",
+    "file_exists",
+    "file_hash",
+    "markdown_value",
+    "http_json",
+    "http_status",
+    "http_headers",
+    "dns_doh",
+    "command",
+    "ssh_command",
+    "tcp_port",
+    "tls_cert",
+}
+_KNOWN_STORE_TYPES = {
+    "markdown",
+    "obsidian",
+    "skills",
+    "flat_memory",
+    "memory",
+    "openviking",
+    "semantic_http",
+    "http_search",
+    "mem0",
+    "supermemory",
+    "hindsight",
+    "sqlite_query",
+    "sqlite",
+    "holographic",
+}
+_MAX_INCLUDE_DEPTH = 5
 
 
 def expand_env(value: Any, env: dict[str, str] | None = None) -> Any:
@@ -49,6 +83,120 @@ def _as_str_tuple(raw: Any, default: tuple[str, ...]) -> tuple[str, ...]:
     if isinstance(raw, list):
         return tuple(str(x) for x in raw)
     raise ConfigError(f"Expected list of strings, got {type(raw).__name__}")
+
+
+def _parse_store_entries(
+    stores_raw: dict[str, Any],
+    settings: AuditSettings,
+    base_dir: Path,
+) -> dict[str, StoreSpec]:
+    stores: dict[str, StoreSpec] = {}
+    for name, spec_raw in stores_raw.items():
+        if not isinstance(spec_raw, dict) or "type" not in spec_raw:
+            raise ConfigError(f"Store '{name}' must be a mapping with a 'type' field")
+        store_type = str(spec_raw["type"])
+        validated_raw = dict(spec_raw)
+        if "root" in validated_raw and validated_raw["root"]:
+            validated_raw["root"] = str(
+                validate_path(
+                    validated_raw["root"], settings.deny_path_substrings, base_dir=base_dir
+                )
+            )
+        if "files" in validated_raw and isinstance(validated_raw["files"], list):
+            validated_raw["files"] = [
+                str(validate_path(f, settings.deny_path_substrings, base_dir=base_dir))
+                for f in validated_raw["files"]
+            ]
+        if "config_path" in validated_raw and validated_raw["config_path"]:
+            validated_raw["config_path"] = str(
+                validate_path(
+                    validated_raw["config_path"], settings.deny_path_substrings, base_dir=base_dir
+                )
+            )
+        if "db_path" in validated_raw and validated_raw["db_path"]:
+            validated_raw["db_path"] = str(
+                validate_path(
+                    validated_raw["db_path"], settings.deny_path_substrings, base_dir=base_dir
+                )
+            )
+        stores[str(name)] = StoreSpec(name=str(name), type=store_type, raw=validated_raw)
+    return stores
+
+
+def _collect_includes(
+    cfg_path: Path,
+    includes_raw: Any,
+    settings: AuditSettings,
+    env: dict[str, str] | None,
+    seen: set[Path],
+    depth: int,
+) -> tuple[dict[str, StoreSpec], list[tuple[dict[str, Any], Path]]]:
+    if not includes_raw:
+        return {}, []
+    if depth >= _MAX_INCLUDE_DEPTH:
+        raise ConfigError(f"Maximum include depth ({_MAX_INCLUDE_DEPTH}) exceeded at {cfg_path}")
+    if not isinstance(includes_raw, list):
+        raise ConfigError("includes must be a list of file paths or globs")
+
+    merged_stores: dict[str, StoreSpec] = {}
+    raw_facts_with_base: list[tuple[dict[str, Any], Path]] = []
+    base_dir = cfg_path.parent
+
+    for entry in includes_raw:
+        pattern = str(entry).strip()
+        if not pattern:
+            continue
+        p = Path(pattern).expanduser()
+        abs_pat = str(p if p.is_absolute() else base_dir / p)
+        matches = sorted(Path(m).resolve() for m in _glob.glob(abs_pat, recursive=True))
+        if not matches:
+            # Allow empty glob patterns only if they contain wildcards; missing explicit path fails.
+            if not any(ch in pattern for ch in ("*", "?", "[")):
+                raise ConfigError(f"Included config file not found: {abs_pat}")
+            continue
+
+        for inc_path in matches:
+            if not inc_path.is_file():
+                continue
+            validate_path(inc_path, settings.deny_path_substrings)
+            if inc_path in seen:
+                raise ConfigError(f"Circular config include detected: {inc_path}")
+            seen.add(inc_path)
+            try:
+                inc_data = yaml.safe_load(inc_path.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError) as exc:
+                raise ConfigError(f"Failed to parse included config '{inc_path}': {exc}") from exc
+            if not isinstance(inc_data, dict):
+                raise ConfigError(f"Included config must be a YAML mapping: {inc_path}")
+            inc_exp = expand_env(inc_data, env)
+
+            sub_stores, sub_facts = _collect_includes(
+                inc_path, inc_exp.get("includes"), settings, env, seen, depth + 1
+            )
+            for sname, sspec in sub_stores.items():
+                if sname in merged_stores:
+                    raise ConfigError(f"Duplicate store '{sname}' across included configs")
+                merged_stores[sname] = sspec
+            raw_facts_with_base.extend(sub_facts)
+
+            inc_stores_raw = inc_exp.get("stores") or {}
+            if not isinstance(inc_stores_raw, dict):
+                raise ConfigError(f"stores in '{inc_path}' must be a mapping")
+            parsed_inc_stores = _parse_store_entries(inc_stores_raw, settings, inc_path.parent)
+            for sname, sspec in parsed_inc_stores.items():
+                if sname in merged_stores:
+                    raise ConfigError(f"Duplicate store '{sname}' in included config '{inc_path}'")
+                merged_stores[sname] = sspec
+
+            inc_facts_raw = inc_exp.get("facts") or []
+            if not isinstance(inc_facts_raw, list):
+                raise ConfigError(f"facts in '{inc_path}' must be a list")
+            for fitem in inc_facts_raw:
+                if not isinstance(fitem, dict):
+                    raise ConfigError(f"Each fact in '{inc_path}' must be a mapping")
+                raw_facts_with_base.append((fitem, inc_path.parent))
+
+    return merged_stores, raw_facts_with_base
 
 
 def load_config(path: str | Path, *, env: dict[str, str] | None = None) -> CanonConfig:
@@ -90,48 +238,32 @@ def load_config(path: str | Path, *, env: dict[str, str] | None = None) -> Canon
     )
 
     base_dir = cfg_path.parent
+    seen_files: set[Path] = {cfg_path}
+    inc_stores, inc_facts = _collect_includes(
+        cfg_path, expanded.get("includes"), settings, env, seen_files, 0
+    )
+
     stores_raw = expanded.get("stores") or {}
     if not isinstance(stores_raw, dict):
         raise ConfigError("stores must be a mapping")
-
-    stores: dict[str, StoreSpec] = {}
-    for name, spec_raw in stores_raw.items():
-        if not isinstance(spec_raw, dict) or "type" not in spec_raw:
-            raise ConfigError(f"Store '{name}' must be a mapping with a 'type' field")
-        store_type = str(spec_raw["type"])
-        validated_raw = dict(spec_raw)
-        if "root" in validated_raw and validated_raw["root"]:
-            validated_raw["root"] = str(
-                validate_path(
-                    validated_raw["root"], settings.deny_path_substrings, base_dir=base_dir
-                )
-            )
-        if "files" in validated_raw and isinstance(validated_raw["files"], list):
-            validated_raw["files"] = [
-                str(validate_path(f, settings.deny_path_substrings, base_dir=base_dir))
-                for f in validated_raw["files"]
-            ]
-        if "config_path" in validated_raw and validated_raw["config_path"]:
-            validated_raw["config_path"] = str(
-                validate_path(
-                    validated_raw["config_path"], settings.deny_path_substrings, base_dir=base_dir
-                )
-            )
-        if "db_path" in validated_raw and validated_raw["db_path"]:
-            validated_raw["db_path"] = str(
-                validate_path(
-                    validated_raw["db_path"], settings.deny_path_substrings, base_dir=base_dir
-                )
-            )
-        stores[str(name)] = StoreSpec(name=str(name), type=store_type, raw=validated_raw)
+    stores = dict(inc_stores)
+    for sname, sspec in _parse_store_entries(stores_raw, settings, base_dir).items():
+        if sname in stores:
+            raise ConfigError(f"Duplicate store '{sname}' conflicts with included config")
+        stores[sname] = sspec
 
     facts_raw = expanded.get("facts") or []
     if not isinstance(facts_raw, list):
         raise ConfigError("facts must be a list")
 
+    all_raw_facts: list[tuple[Any, Path]] = [
+        *inc_facts,
+        *((item, base_dir) for item in facts_raw),
+    ]
+
     facts: list[FactSpec] = []
     seen_ids: set[str] = set()
-    for item in facts_raw:
+    for item, item_base in all_raw_facts:
         if not isinstance(item, dict) or "id" not in item:
             raise ConfigError("Each fact must be a mapping with an 'id'")
         fact_id = str(item["id"]).strip()
@@ -146,11 +278,11 @@ def load_config(path: str | Path, *, env: dict[str, str] | None = None) -> Canon
             probe = dict(probe)
             if "path" in probe and probe["path"]:
                 probe["path"] = str(
-                    validate_path(probe["path"], settings.deny_path_substrings, base_dir=base_dir)
+                    validate_path(probe["path"], settings.deny_path_substrings, base_dir=item_base)
                 )
             if isinstance(probe.get("paths"), list):
                 probe["paths"] = [
-                    str(validate_path(p, settings.deny_path_substrings, base_dir=base_dir))
+                    str(validate_path(p, settings.deny_path_substrings, base_dir=item_base))
                     for p in probe["paths"]
                 ]
 
@@ -217,6 +349,16 @@ def load_config(path: str | Path, *, env: dict[str, str] | None = None) -> Canon
         min_fail = int(item.get("min_consecutive_failures", 1))
         if min_fail < 1:
             raise ConfigError(f"Fact '{fact_id}' min_consecutive_failures must be >= 1")
+        severity = str(item.get("severity", "error")).strip().lower()
+        if severity not in _VALID_SEVERITIES:
+            raise ConfigError(
+                f"Fact '{fact_id}' invalid severity '{severity}' (use info, warn, or error)"
+            )
+        tags = tuple(
+            t.strip().lower()
+            for t in _as_str_tuple(item.get("tags"), ())
+            if t.strip()
+        )
 
         facts.append(
             FactSpec(
@@ -228,6 +370,8 @@ def load_config(path: str | Path, *, env: dict[str, str] | None = None) -> Canon
                 accepted_until=accepted_until,
                 accepted_reason=accepted_reason,
                 min_consecutive_failures=min_fail,
+                severity=severity,
+                tags=tags,
             )
         )
 
@@ -238,3 +382,36 @@ def load_config(path: str | Path, *, env: dict[str, str] | None = None) -> Canon
         facts=tuple(facts),
         config_path=str(cfg_path),
     )
+
+
+def validate_config(config: CanonConfig) -> list[str]:
+    """Zero-I/O static validation of store types, probe types, regexes, and dates."""
+    from .stores.markdown import parse_iso_date
+
+    errors: list[str] = []
+    for sname, spec in sorted(config.stores.items()):
+        if spec.type.strip().lower() not in _KNOWN_STORE_TYPES:
+            errors.append(f"store '{sname}': unsupported type '{spec.type}'")
+
+    for fact in config.facts:
+        if fact.probe is not None:
+            ptype = str(fact.probe.get("type", "")).strip()
+            if ptype not in _KNOWN_PROBE_TYPES:
+                errors.append(f"fact '{fact.id}': unsupported probe type '{ptype}'")
+            for regex_key in ("regex", "pattern"):
+                if fact.probe.get(regex_key) is not None:
+                    try:
+                        re.compile(str(fact.probe[regex_key]))
+                    except re.error as exc:
+                        errors.append(f"fact '{fact.id}' probe.{regex_key}: invalid regex ({exc})")
+        if fact.accepted_until is not None and parse_iso_date(fact.accepted_until) is None:
+            errors.append(f"fact '{fact.id}': invalid accepted_until date '{fact.accepted_until}'")
+        for idx, assertion in enumerate(fact.assertions):
+            if assertion.pattern is not None:
+                try:
+                    re.compile(assertion.pattern)
+                except re.error as exc:
+                    errors.append(
+                        f"fact '{fact.id}' assertion[{idx}] ({assertion.store}): invalid regex ({exc})"
+                    )
+    return errors

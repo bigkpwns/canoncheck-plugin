@@ -30,6 +30,19 @@ RUN_SCHEMA = {
                 "items": {"type": "string"},
                 "description": "Optional list of store names to restrict the audit.",
             },
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional list of fact tags to restrict the audit.",
+            },
+            "offline": {
+                "type": "boolean",
+                "description": "Skip network probes and stores as SOFT_SKIP when true.",
+            },
+            "workers": {
+                "type": "integer",
+                "description": "Parallel worker threads (default 4, capped at 16).",
+            },
         },
         "required": [],
     },

@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Sequence
 
 from . import __version__
-from .config import load_config
-from .engine import run_audit, run_doctor
+from .config import load_config, validate_config
+from .engine import run_audit, run_doctor, write_receipt
 from .formatters import (
     format_diff,
     format_doctor,
@@ -99,6 +99,20 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
     run_p.add_argument("--fact", action="append", default=[], help="Restrict to fact id (repeatable)")
     run_p.add_argument("--store", action="append", default=[], help="Restrict to store name (repeatable)")
+    run_p.add_argument("--tag", action="append", default=[], help="Restrict to fact tag (repeatable)")
+    run_p.add_argument("--workers", type=int, default=4, help="Parallel worker threads (default: 4)")
+    run_p.add_argument("--offline", action="store_true", help="Skip network probes/stores as SOFT_SKIP")
+    run_p.add_argument(
+        "--fail-on",
+        choices=["info", "warn", "error"],
+        default="error",
+        help="Minimum finding severity causing exit code 1 (default: error)",
+    )
+    run_p.add_argument(
+        "--receipt",
+        default=None,
+        help="Write a SHA-256-hashed timestamped compliance receipt JSON to this path",
+    )
     run_p.add_argument("-q", "--quiet", action="store_true", help="Emit nothing on clean run")
     run_p.add_argument("-v", "--verbose", action="store_true", help="Include summary, skips, and suppressed")
     run_p.add_argument("--json", action="store_true", help="Shorthand for --format json")
@@ -125,6 +139,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ret_p.add_argument("fact_id", help="Fact id whose retired values should be swept")
     ret_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
     ret_p.add_argument("--store", action="append", default=[], help="Restrict to store name")
+    ret_p.add_argument("--offline", action="store_true", help="Skip network stores")
     ret_p.add_argument("-q", "--quiet", action="store_true", help="Emit nothing when clean")
     ret_p.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -132,10 +147,18 @@ def _build_parser() -> argparse.ArgumentParser:
     diff_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
     diff_p.add_argument("--fact", action="append", default=[], help="Restrict to fact id (repeatable)")
     diff_p.add_argument("--store", action="append", default=[], help="Restrict to store name (repeatable)")
+    diff_p.add_argument("--tag", action="append", default=[], help="Restrict to fact tag (repeatable)")
+    diff_p.add_argument("--workers", type=int, default=4, help="Parallel worker threads (default: 4)")
+    diff_p.add_argument("--offline", action="store_true", help="Skip network probes/stores as SOFT_SKIP")
 
     list_p = sub.add_parser("list", help="List configured stores, facts, probes, and tombstones")
     list_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
+    list_p.add_argument("--tag", action="append", default=[], help="Restrict to fact tag (repeatable)")
     list_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    val_p = sub.add_parser("validate", help="Static zero-I/O config, regex, and schema preflight check")
+    val_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
+    val_p.add_argument("--json", action="store_true", help="Emit JSON output")
 
     doc_p = sub.add_parser("doctor", help="Validate config, store roots, SSH binary, and OpenViking status")
     doc_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
@@ -188,8 +211,37 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         config = load_config(args.config)
+        if args.command == "validate":
+            import json as _json
+
+            errs = validate_config(config)
+            if args.json:
+                sys.stdout.write(
+                    _json.dumps(
+                        {
+                            "ok": len(errs) == 0,
+                            "stores": len(config.stores),
+                            "facts": len(config.facts),
+                            "errors": errs,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
+            elif not errs:
+                sys.stdout.write(
+                    f"CONFIG_OK ({len(config.stores)} stores, {len(config.facts)} facts)\n"
+                )
+            else:
+                sys.stdout.write(f"CONFIG_INVALID count={len(errs)}\n")
+                for e in errs:
+                    sys.stdout.write(f"- {e}\n")
+            return 0 if not errs else 2
         if args.command == "list":
-            sys.stdout.write(format_list(config, as_json=bool(args.json)))
+            sys.stdout.write(
+                format_list(config, as_json=bool(args.json), tag_filter=args.tag or None)
+            )
             return 0
         if args.command == "doctor":
             checks = run_doctor(config)
@@ -200,30 +252,41 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config,
                 fact_filter=args.fact or None,
                 store_filter=args.store or None,
+                tag_filter=args.tag or None,
+                offline=bool(args.offline),
+                workers=int(args.workers),
             )
             sys.stdout.write(format_diff(report, redact=config.settings.redact_secrets))
-            return 0 if report.is_clean else 1
+            return 0 if not report.has_failure("error") else 1
         if args.command == "verify-retire":
             report = run_audit(
                 config,
                 fact_filter=[args.fact_id],
                 store_filter=args.store or None,
                 retired_only=True,
+                offline=bool(args.offline),
             )
             monitor_mode = False
             verbose = False
             fmt = "json" if args.json else "text"
+            fail_on = "info"
         else:
             state_path = Path(args.state).expanduser() if args.state else None
             report = run_audit(
                 config,
                 fact_filter=args.fact or None,
                 store_filter=args.store or None,
+                tag_filter=args.tag or None,
+                offline=bool(args.offline),
+                workers=int(args.workers),
                 state_path=state_path,
             )
+            if args.receipt:
+                write_receipt(config, report, Path(args.receipt).expanduser())
             monitor_mode = bool(args.monitor)
             verbose = bool(args.verbose)
             fmt = "json" if args.json else str(args.format)
+            fail_on = str(args.fail_on)
     except CanonCheckError as exc:
         print(f"canoncheck: {exc}", file=sys.stderr)
         return 2
@@ -245,7 +308,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
 
-    if report.is_clean or monitor_mode:
+    if monitor_mode or not report.has_failure(fail_on):
         return 0
     return 1
 

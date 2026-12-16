@@ -75,6 +75,8 @@ class FactSpec:
     accepted_until: str | None = None
     accepted_reason: str = ""
     min_consecutive_failures: int = 1
+    severity: str = "error"  # info | warn | error
+    tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,7 @@ class Finding:
     line: int | None = None
     retire_uri: str | None = None
     verify_cmd: str | None = None
+    severity: str = "error"
 
     def sort_key(self) -> tuple[str, str, str, str, int, str]:
         return (
@@ -121,6 +124,7 @@ class Finding:
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "code": self.code,
+            "severity": self.severity,
             "fact_id": self.fact_id,
             "store": self.store,
             "target": self.target,
@@ -187,6 +191,11 @@ class RunReport:
     @property
     def is_clean(self) -> bool:
         return len(self.findings) == 0
+
+    def has_failure(self, fail_on: str = "error") -> bool:
+        ranks = {"info": 1, "warn": 2, "error": 3}
+        threshold = ranks.get(fail_on.lower(), 3)
+        return any(ranks.get(f.severity.lower(), 3) >= threshold for f in self.findings)
 
     @property
     def retire_uris(self) -> tuple[str, ...]:

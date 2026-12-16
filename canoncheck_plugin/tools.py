@@ -41,10 +41,15 @@ def handle_run(params: dict[str, Any] | None = None, **kwargs: Any) -> str:
             cwd=runtime.resolve_session_cwd(),
         )
         config = load_config(cfg_path)
+        raw_workers = args.get("workers")
+        workers = max(1, min(int(raw_workers), 16)) if raw_workers is not None else 4
         report = run_audit(
             config,
             fact_filter=_as_str_list(args.get("fact_ids")),
             store_filter=_as_str_list(args.get("stores")),
+            tag_filter=_as_str_list(args.get("tags")),
+            offline=bool(args.get("offline", False)),
+            workers=workers,
             extra_acks=runtime.load_acks(),
         )
         raw = json.loads(format_json(report, redact=config.settings.redact_secrets))
