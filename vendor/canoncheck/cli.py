@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from . import __version__
+from .config import load_config
+from .engine import run_audit, run_doctor
+from .formatters import format_diff, format_doctor, format_json, format_list, format_text
+from .models import CanonCheckError
+
+_STARTER_CONFIG = """version: 1
+
+settings:
+  exclude_paths:
+    - "**/40_Archive/**"
+    - "**/Retired/**"
+    - "**/.obsidian/**"
+    - "**/.git/**"
+  exclude_sections:
+    - History
+    - Changelog
+    - Archive
+    - Pre-Migration
+    - Retired
+  deny_path_substrings:
+    - OneDrive
+  redact_secrets: true
+  default_timeout_seconds: 5
+
+stores:
+  obsidian:
+    type: markdown
+    root: "./docs"
+    ttl_days_default: 30
+    audit_ttl: false
+  skills:
+    type: skills
+    root: "./skills"
+    check_broken_refs: true
+  memory:
+    type: flat_memory
+    files:
+      - "./MEMORY.md"
+  # openviking:
+  #   type: openviking
+  #   config_path: "~/.openviking/ovcli.conf"
+  #   limit: 10
+  #   score_threshold: 0.15
+  #   reachability: soft
+
+facts:
+  - id: service.endpoint
+    description: "Verify primary service endpoint matches docs and memory"
+    probe:
+      type: static
+      value: "http://127.0.0.1:8080"
+    stores:
+      - store: obsidian
+        file: "Architecture.md"
+        expect_present: true
+        max_age_days: 30
+      - store: memory
+        expect_present: true
+    retired:
+      - value: "old-host.lan:8080"
+        reason: "Migrated to localhost"
+        sweep_stores: ["obsidian", "skills", "memory"]
+"""
+
+
+def _configure_stdio() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", newline="\n")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="canoncheck",
+        description="0-token drift auditor between live system state and knowledge stores.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_p = sub.add_parser("run", help="Run live probes and knowledge-store drift checks")
+    run_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
+    run_p.add_argument("--fact", action="append", default=[], help="Restrict to fact id (repeatable)")
+    run_p.add_argument("--store", action="append", default=[], help="Restrict to store name (repeatable)")
+    run_p.add_argument("-q", "--quiet", action="store_true", help="Emit nothing on clean run")
+    run_p.add_argument("-v", "--verbose", action="store_true", help="Include summary and soft skips")
+    run_p.add_argument("--json", action="store_true", help="Emit JSON reconciliation manifest")
+    run_p.add_argument(
+        "--monitor",
+        action="store_true",
+        help="Exit 0 even on drift (for hash-gated monitor_script cron wrappers)",
+    )
+
+    ret_p = sub.add_parser(
+        "verify-retire", help="Sweep only retired tombstones for a specific fact id"
+    )
+    ret_p.add_argument("fact_id", help="Fact id whose retired values should be swept")
+    ret_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
+    ret_p.add_argument("--store", action="append", default=[], help="Restrict to store name")
+    ret_p.add_argument("-q", "--quiet", action="store_true", help="Emit nothing when clean")
+    ret_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    diff_p = sub.add_parser("diff", help="Render a human-readable live vs. store status table")
+    diff_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
+    diff_p.add_argument("--fact", action="append", default=[], help="Restrict to fact id (repeatable)")
+    diff_p.add_argument("--store", action="append", default=[], help="Restrict to store name (repeatable)")
+
+    list_p = sub.add_parser("list", help="List configured stores, facts, probes, and tombstones")
+    list_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
+    list_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    doc_p = sub.add_parser("doctor", help="Validate config, store roots, SSH binary, and OpenViking status")
+    doc_p.add_argument("-c", "--config", default="canoncheck.yaml", help="Path to YAML config")
+    doc_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    init_p = sub.add_parser("init", help="Write a starter canoncheck.yaml")
+    init_p.add_argument("-o", "--output", default="canoncheck.yaml", help="Destination YAML path")
+    init_p.add_argument("--force", action="store_true", help="Overwrite existing file")
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _configure_stdio()
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "init":
+        dest = Path(args.output)
+        if dest.exists() and not args.force:
+            print(f"canoncheck: '{dest}' already exists (pass --force to overwrite)", file=sys.stderr)
+            return 2
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(_STARTER_CONFIG, encoding="utf-8", newline="\n")
+        print(f"Wrote starter config to {dest}")
+        return 0
+
+    try:
+        config = load_config(args.config)
+        if args.command == "list":
+            sys.stdout.write(format_list(config, as_json=bool(args.json)))
+            return 0
+        if args.command == "doctor":
+            checks = run_doctor(config)
+            sys.stdout.write(format_doctor(checks, as_json=bool(args.json)))
+            return 0 if all(c.ok for c in checks) else 1
+        if args.command == "diff":
+            report = run_audit(
+                config,
+                fact_filter=args.fact or None,
+                store_filter=args.store or None,
+            )
+            sys.stdout.write(format_diff(report, redact=config.settings.redact_secrets))
+            return 0 if report.is_clean else 1
+        if args.command == "verify-retire":
+            report = run_audit(
+                config,
+                fact_filter=[args.fact_id],
+                store_filter=args.store or None,
+                retired_only=True,
+            )
+            monitor_mode = False
+            verbose = False
+        else:
+            report = run_audit(
+                config,
+                fact_filter=args.fact or None,
+                store_filter=args.store or None,
+            )
+            monitor_mode = bool(args.monitor)
+            verbose = bool(args.verbose)
+    except CanonCheckError as exc:
+        print(f"canoncheck: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        sys.stdout.write(format_json(report, redact=config.settings.redact_secrets))
+    else:
+        sys.stdout.write(
+            format_text(
+                report,
+                quiet=bool(args.quiet),
+                verbose=verbose,
+                redact=config.settings.redact_secrets,
+            )
+        )
+
+    if report.is_clean or monitor_mode:
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

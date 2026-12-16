@@ -1,0 +1,298 @@
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+import canoncheck_plugin
+from canoncheck_plugin import cli as plugin_cli
+from canoncheck_plugin import runtime, slash, tools
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+
+
+class _MockContext:
+    def __init__(self) -> None:
+        self.tools: dict[str, dict[str, Any]] = {}
+        self.commands: dict[str, dict[str, Any]] = {}
+        self.cli_commands: dict[str, dict[str, Any]] = {}
+        self.skills: dict[str, dict[str, Any]] = {}
+
+    def register_tool(self, *, name: str, toolset: str, schema: dict[str, Any], handler: Any) -> None:
+        self.tools[name] = {"toolset": toolset, "schema": schema, "handler": handler}
+
+    def register_command(self, name: str, handler: Any, *, description: str = "", args_hint: str = "") -> None:
+        self.commands[name] = {"handler": handler, "description": description, "args_hint": args_hint}
+
+    def register_cli_command(
+        self,
+        *,
+        name: str,
+        help: str,
+        setup_fn: Any,
+        handler_fn: Any,
+        description: str = "",
+    ) -> None:
+        self.cli_commands[name] = {
+            "help": help,
+            "setup_fn": setup_fn,
+            "handler_fn": handler_fn,
+            "description": description,
+        }
+
+    def register_skill(self, *, name: str, path: Path, description: str = "") -> None:
+        self.skills[name] = {"path": path, "description": description}
+
+
+def _make_profile_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    profile_home = tmp_path / "hermes_profile"
+    docs = profile_home / "docs"
+    docs.mkdir(parents=True)
+    mem = profile_home / "MEMORY.md"
+
+    (docs / "Host.md").write_text(
+        f"---\nlast_verified: {date.today().isoformat()}\n---\nEndpoint: http://127.0.0.1:12434\n",
+        encoding="utf-8",
+    )
+    mem.write_text("Endpoint: http://127.0.0.1:12434\n", encoding="utf-8")
+
+    cfg = profile_home / "canoncheck.yaml"
+    cfg.write_text(
+        f"""version: 1
+stores:
+  obsidian:
+    type: markdown
+    root: "{docs.as_posix()}"
+  memory:
+    type: flat_memory
+    files:
+      - "{mem.as_posix()}"
+facts:
+  - id: host.endpoint
+    probe:
+      type: static
+      value: "http://127.0.0.1:12434"
+    stores:
+      - store: obsidian
+        file: "Host.md"
+        expect_present: true
+        max_age_days: 30
+      - store: memory
+        expect_present: true
+    retired:
+      - value: "old.lan:12434"
+        reason: "Migrated to localhost"
+        sweep_stores: ["obsidian", "memory"]
+""",
+        encoding="utf-8",
+    )
+    return profile_home, mem
+
+
+def test_manifest_and_fast_register() -> None:
+    manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+    assert manifest["name"] == "canoncheck"
+    assert manifest["manifest_version"] == 2
+    assert manifest["api_version"] == 1
+    assert set(manifest["provides_tools"]) == {
+        "canoncheck_run",
+        "canoncheck_verify_retire",
+        "canoncheck_doctor",
+    }
+    assert manifest["provides_hooks"] == []
+    assert any("pyyaml" in dep.lower() for dep in manifest["pip_dependencies"])
+    assert "config_path" in manifest["config_schema"]
+
+    ctx = _MockContext()
+    t0 = time.monotonic()
+    canoncheck_plugin.register(ctx)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.5
+    assert set(ctx.tools.keys()) == {
+        "canoncheck_run",
+        "canoncheck_verify_retire",
+        "canoncheck_doctor",
+    }
+    assert "canoncheck" in ctx.commands
+    assert "canoncheck" in ctx.cli_commands
+    assert "canoncheck" in ctx.skills
+    assert ctx.skills["canoncheck"]["path"].is_file()
+    assert len(ctx.skills["canoncheck"]["description"]) <= 60
+
+    # Also verify Hermes directory-plugin loading via root __init__.py
+    import importlib.util
+    import sys
+
+    mod_name = "_hermes_dir_canoncheck_test"
+    spec = importlib.util.spec_from_file_location(
+        mod_name,
+        PLUGIN_ROOT / "__init__.py",
+        submodule_search_locations=[str(PLUGIN_ROOT)],
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        dir_ctx = _MockContext()
+        mod.register(dir_ctx)
+        assert set(dir_ctx.tools.keys()) == {
+            "canoncheck_run",
+            "canoncheck_verify_retire",
+            "canoncheck_doctor",
+        }
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+def test_tools_slash_cli_and_profile_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile_home, mem = _make_profile_fixture(tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.delenv("CANONCHECK_CONFIG", raising=False)
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: profile_home)
+
+    # Clean run via tool
+    out = json.loads(tools.handle_run({}))
+    assert out["ok"] is True
+    assert out["status"] == "clean"
+    assert out["count"] == 0
+
+    # Clean run via /canoncheck slash command
+    assert slash.handle("") == "CANON_OK"
+    assert "checked facts=1" in slash.handle("verbose")
+    assert "Usage:" in slash.handle("help")
+
+    # Introduce retired leftover and verify tool + slash + CLI detect it
+    mem.write_text("Endpoint: http://127.0.0.1:12434\nStale: old.lan:12434\n", encoding="utf-8")
+
+    drift_out = json.loads(tools.handle_verify_retire({"fact_id": "host.endpoint"}))
+    assert drift_out["ok"] is True
+    assert drift_out["status"] == "drift"
+    assert drift_out["count"] == 1
+    assert drift_out["findings"][0]["code"] == "RETIRED_LEFTOVER"
+
+    slash_verify = slash.handle("verify host.endpoint")
+    assert "DRIFT_FOUND count=1" in slash_verify
+    slash_json = slash.handle("json")
+    assert "```json" in slash_json and '"status": "drift"' in slash_json
+
+    # Blocked OneDrive path rejected cleanly by tool
+    blocked = json.loads(tools.handle_run({"config": "C:/Users/test/OneDrive/canoncheck.yaml"}))
+    assert blocked["ok"] is False
+    assert "safety guard" in blocked["error"].lower()
+
+    # CLI wiring via argparse (`hermes canoncheck run --monitor`, `diff`, `list`, `doctor`)
+    parser = argparse.ArgumentParser(prog="hermes canoncheck")
+    plugin_cli.setup_parser(parser)
+    args = parser.parse_args(["run", "--monitor"])
+    capsys.readouterr()
+    assert args.func(args) == 0
+    assert "DRIFT_FOUND count=1" in capsys.readouterr().out
+
+    # Doctor tool + slash diff/list/doctor
+    doc_json = json.loads(tools.handle_doctor({}))
+    assert doc_json["ok"] is True
+    assert "core_version" in doc_json
+    assert "DOCTOR_OK" in slash.handle("doctor")
+    assert "host.endpoint" in slash.handle("list")
+    assert "host.endpoint" in slash.handle("diff")
+
+
+def test_hermes_auto_onboarding_zero_secrets_and_runnable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "hermes_home"
+    (home / "skills" / "demo").mkdir(parents=True)
+    (home / "memories").mkdir(parents=True)
+    (home / "cron").mkdir(parents=True)
+    ov_conf = tmp_path / "ovcli.conf"
+    ov_conf.write_text(json.dumps({"url": "http://127.0.0.1:1933", "api_key": "ov-secret-999"}), encoding="utf-8")
+
+    (home / ".env").write_text("OPENAI_API_KEY=sk-topsecret1234567890\n", encoding="utf-8")
+    (home / "config.yaml").write_text(
+        f"api_key: sk-configsecret999\nmemory:\n  openviking:\n    ovcli_config_path: {ov_conf.as_posix()}\n",
+        encoding="utf-8",
+    )
+    (home / "memories" / "MEMORY.md").write_text("# Memory\nClean.\n", encoding="utf-8")
+    (home / "cron" / "jobs.json").write_text(
+        json.dumps({"jobs": [{"id": "j1", "enabled": True, "timezone": "America/Chicago"}]}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: home)
+
+    parser = argparse.ArgumentParser(prog="hermes canoncheck")
+    plugin_cli.setup_parser(parser)
+    args = parser.parse_args(["init", "--hermes"])
+    assert args.func(args) == 0
+
+    generated_path = home / "canoncheck.yaml"
+    assert generated_path.is_file()
+    raw_yaml = generated_path.read_text(encoding="utf-8")
+    assert "sk-topsecret1234567890" not in raw_yaml
+    assert "sk-configsecret999" not in raw_yaml
+    assert "ov-secret-999" not in raw_yaml
+    assert "hermes.cron_timezone" in raw_yaml
+    assert "openviking:" in raw_yaml
+
+    # Generated config must run cleanly out of the box.
+    capsys.readouterr()
+    run_args = parser.parse_args(["run", "-c", str(generated_path)])
+    assert run_args.func(run_args) == 0
+    assert capsys.readouterr().out == "CANON_OK\n"
+
+
+@pytest.mark.parametrize(
+    ("provider", "extra_yaml", "expected_store_type"),
+    [
+        ("mem0", "  mem0:\n    user_id: alice\n    api_key: secret-m0\n", "mem0"),
+        ("supermemory", "  supermemory:\n    api_key: secret-sm\n", "supermemory"),
+        ("hindsight", "  hindsight:\n    endpoint: http://127.0.0.1:8888\n    bank_id: main\n", "hindsight"),
+        ("holographic", "", "sqlite_query"),
+    ],
+)
+def test_hermes_onboarding_detects_other_memory_providers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    extra_yaml: str,
+    expected_store_type: str,
+) -> None:
+    import sqlite3
+
+    home = tmp_path / f"home_{provider}"
+    (home / "memories").mkdir(parents=True)
+    (home / "memories" / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
+    if provider == "holographic":
+        (home / "holographic").mkdir()
+        with sqlite3.connect(home / "holographic" / "memory.db") as conn:
+            conn.execute("CREATE TABLE memories (id TEXT, content TEXT)")
+
+    (home / "config.yaml").write_text(
+        f"memory:\n  provider: {provider}\n{extra_yaml}",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: home)
+
+    parser = argparse.ArgumentParser(prog="hermes canoncheck")
+    plugin_cli.setup_parser(parser)
+    assert parser.parse_args(["init", "--hermes"]).func(parser.parse_args(["init", "--hermes"])) == 0
+
+    raw_yaml = (home / "canoncheck.yaml").read_text(encoding="utf-8")
+    assert "secret-m0" not in raw_yaml
+    assert "secret-sm" not in raw_yaml
+    parsed = yaml.safe_load(raw_yaml)
+    assert parsed["stores"][provider]["type"] == expected_store_type
+    assert parser.parse_args(["run", "-c", str(home / "canoncheck.yaml")]).func(
+        parser.parse_args(["run", "-c", str(home / "canoncheck.yaml")])
+    ) == 0

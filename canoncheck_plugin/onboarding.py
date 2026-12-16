@@ -1,0 +1,224 @@
+"""Zero-secret Hermes profile auto-onboarding for `hermes canoncheck init --hermes`."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+def _safe_yaml_load(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8", errors="replace"))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, yaml.YAMLError):
+        return {}
+
+
+def _detect_cron_timezone(jobs_path: Path) -> tuple[bool, str]:
+    if not jobs_path.is_file():
+        return False, ""
+    try:
+        data = json.loads(jobs_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return False, ""
+    jobs = data.get("jobs", []) if isinstance(data, dict) else data if isinstance(data, list) else []
+    tzs = [
+        str(j.get("timezone")).strip()
+        for j in jobs
+        if isinstance(j, dict) and j.get("enabled") and j.get("timezone")
+    ]
+    if not tzs:
+        return True, ""
+    most_common = Counter(tzs).most_common(1)[0][0]
+    return True, most_common
+
+
+def _detect_external_memory_store(home: Path, cfg: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Detect the active `memory.provider` without ever reading `.env` or copying secrets."""
+    mem = cfg.get("memory")
+    if not isinstance(mem, dict):
+        return None
+    provider = str(mem.get("provider") or "").strip().lower()
+
+    if provider == "openviking" or (not provider and isinstance(mem.get("openviking"), dict)):
+        ov = mem.get("openviking") if isinstance(mem.get("openviking"), dict) else {}
+        raw_path = str(ov.get("ovcli_config_path") or "").strip()
+        store: dict[str, Any] = {
+            "type": "openviking",
+            "limit": 10,
+            "score_threshold": 0.15,
+            "timeout": 10,
+            "reachability": "soft",
+            "exclude_uri_substrings": ["/memories/events/"],
+        }
+        if raw_path and Path(raw_path).expanduser().is_file():
+            store["config_path"] = Path(raw_path).expanduser().as_posix()
+            return "openviking", store
+        endpoint = str(ov.get("endpoint") or "").strip()
+        if endpoint.startswith(("http://", "https://")) and "@" not in endpoint:
+            store["endpoint"] = endpoint
+            return "openviking", store
+        if provider == "openviking":
+            return "openviking", store
+        return None
+
+    if provider == "mem0":
+        m0 = mem.get("mem0") if isinstance(mem.get("mem0"), dict) else {}
+        store = {
+            "type": "mem0",
+            "api_key_env": "MEM0_API_KEY",
+            "reachability": "soft",
+        }
+        user_id = str(m0.get("user_id") or "").strip()
+        if user_id:
+            store["user_id"] = user_id
+        return "mem0", store
+
+    if provider == "supermemory":
+        return "supermemory", {
+            "type": "supermemory",
+            "api_key_env": "SUPERMEMORY_API_KEY",
+            "reachability": "soft",
+        }
+
+    if provider == "hindsight":
+        hs = mem.get("hindsight") if isinstance(mem.get("hindsight"), dict) else {}
+        store = {
+            "type": "hindsight",
+            "api_key_env": "HINDSIGHT_API_KEY",
+            "reachability": "soft",
+        }
+        endpoint = str(hs.get("endpoint") or hs.get("base_url") or "").strip()
+        if endpoint.startswith(("http://", "https://")) and "@" not in endpoint:
+            bank = str(hs.get("bank_id") or "default").strip()
+            store["endpoint"] = f"{endpoint.rstrip('/')}/v1/default/banks/{bank}/memories/recall"
+        return "hindsight", store
+
+    if provider == "holographic":
+        holo_dir = home / "holographic"
+        if holo_dir.is_dir():
+            dbs = sorted(
+                list(holo_dir.glob("*.db")) + list(holo_dir.glob("*.sqlite")) + list(holo_dir.glob("*.sqlite3"))
+            )
+            if dbs:
+                return "holographic", {
+                    "type": "sqlite_query",
+                    "db_path": dbs[0].as_posix(),
+                    "query": "SELECT id, content FROM memories WHERE content LIKE :pattern",
+                    "reachability": "soft",
+                }
+        return None
+
+    return None
+
+
+def generate_hermes_config(hermes_home: Path) -> str:
+    """Inspect a Hermes profile read-only and emit a ready-to-run canoncheck.yaml.
+
+    Never reads `.env` or copies secrets into the generated YAML.
+    """
+    home = hermes_home.expanduser().resolve(strict=False)
+    cfg = _safe_yaml_load(home / "config.yaml")
+
+    stores: dict[str, Any] = {}
+    facts: list[dict[str, Any]] = []
+
+    skills_dir = home / "skills"
+    if skills_dir.is_dir():
+        stores["hermes_skills"] = {
+            "type": "skills",
+            "root": skills_dir.as_posix(),
+            "check_broken_refs": False,
+        }
+
+    mem_file = home / "memories" / "MEMORY.md"
+    if mem_file.is_file():
+        stores["hermes_memory"] = {
+            "type": "flat_memory",
+            "files": [mem_file.as_posix()],
+        }
+
+    detected = _detect_external_memory_store(home, cfg)
+    if detected is not None:
+        sname, sspec = detected
+        stores[sname] = sspec
+
+    req_paths: list[str] = []
+    if (home / "config.yaml").is_file():
+        req_paths.append((home / "config.yaml").as_posix())
+    if mem_file.is_file():
+        req_paths.append(mem_file.as_posix())
+    if req_paths:
+        facts.append(
+            {
+                "id": "hermes.profile_files",
+                "description": "Verify core Hermes profile config and memory files exist",
+                "probe": {"type": "file_exists", "paths": req_paths},
+                "stores": [],
+            }
+        )
+
+    jobs_path = home / "cron" / "jobs.json"
+    has_jobs, common_tz = _detect_cron_timezone(jobs_path)
+    if has_jobs and common_tz:
+        facts.append(
+            {
+                "id": "hermes.cron_timezone",
+                "description": f"Every enabled cron job pins {common_tz} timezone",
+                "probe": {
+                    "type": "file_value",
+                    "path": jobs_path.as_posix(),
+                    "json_all_match": {
+                        "where": {"enabled": True},
+                        "assert": {"timezone": common_tz},
+                        "min_matches": 1,
+                    },
+                },
+                "stores": [],
+            }
+        )
+
+    if not facts:
+        facts.append(
+            {
+                "id": "hermes.home_check",
+                "description": "Starter static assertion (customize with your docs and tombstones)",
+                "probe": {"type": "static", "value": "ok"},
+                "stores": [],
+            }
+        )
+
+    doc = {
+        "version": 1,
+        "settings": {
+            "exclude_paths": [
+                "**/40_Archive/**",
+                "**/Retired/**",
+                "**/.obsidian/**",
+                "**/.git/**",
+            ],
+            "exclude_sections": [
+                "History",
+                "Changelog",
+                "Archive",
+                "Pre-Migration",
+                "Retired",
+            ],
+            "deny_path_substrings": ["OneDrive"],
+            "redact_secrets": True,
+            "default_timeout_seconds": 8,
+        },
+        "stores": stores,
+        "facts": facts,
+    }
+    header = (
+        "# Auto-generated by `hermes canoncheck init --hermes` (read-only inspection, zero secrets).\n"
+        "# Add your Obsidian vault store, doc assertions, and retired tombstones below.\n"
+    )
+    return header + yaml.safe_dump(doc, sort_keys=False)

@@ -1,0 +1,48 @@
+name: canoncheck
+label: Canoncheck
+kind: standalone
+version: "0.1.0"
+manifest_version: 2
+api_version: 1
+author: Caleb Garber
+license: MIT
+homepage: https://github.com/bigkpwns/canoncheck-plugin
+description: >-
+  0-token deterministic drift detector between live system state and AI agent
+  knowledge stores (Obsidian/Markdown, SKILL.md, MEMORY.md, and OpenViking).
+  Adds read-only canoncheck_run, canoncheck_verify_retire, and canoncheck_doctor
+  tools, the /canoncheck slash command (run, diff, list, doctor, verify),
+  `hermes canoncheck` CLI subcommands (including `init --hermes`), and the
+  bundled canoncheck:canoncheck reconciliation skill.
+requires_hermes: ">=0.21.1"
+tags:
+  - drift
+  - audit
+  - obsidian
+  - openviking
+  - knowledge
+  - security
+  - zero-token
+pip_dependencies:
+  - "PyYAML>=6.0.1"
+provides_tools:
+  - canoncheck_run
+  - canoncheck_verify_retire
+  - canoncheck_doctor
+provides_hooks: []
+config_schema:
+  config_path:
+    type: str
+    default: "canoncheck.yaml"
+    label: Config file path
+    description: Path to canoncheck YAML config (relative paths resolve under the active profile's HERMES_HOME).
+  canoncheck_src_path:
+    type: str
+    default: ""
+    label: Core library source path (optional)
+    description: Optional filesystem path to the standalone canoncheck/src directory when canoncheck is not pip-installed.
+  default_timeout_seconds:
+    type: int
+    default: 8
+    label: Default probe timeout (seconds)
+    description: Fallback timeout in seconds when not set in canoncheck.yaml (1 to 60).
