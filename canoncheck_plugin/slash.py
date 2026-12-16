@@ -77,7 +77,12 @@ def handle(raw_args: str = "", *, ctx: Any = None, session_key: str = "") -> str
         except (runtime.CoreLibraryMissingError, ValueError) as exc:
             return f"canoncheck error: {exc}"
         except Exception as exc:
-            return f"canoncheck error: {exc}"
+            try:
+                from canoncheck.security import redact_secrets
+
+                return f"canoncheck error: {redact_secrets(str(exc))}"
+            except Exception:
+                return f"canoncheck error: {exc}"
 
     if tokens and tokens[0].lower() == "unack":
         if len(tokens) < 2:

@@ -237,14 +237,14 @@ Note that `canoncheck_verify_retire` and `/canoncheck verify` are **strictly rea
 
 ## 0-token scheduled monitoring (`monitor_script`)
 
-Run the built-in helper to write `$HERMES_HOME/scripts/canoncheck_monitor.py` and preview (or apply with `--apply`) the hash-gated Hermes cron job:
+Run the built-in helper to write `$HERMES_HOME/scripts/canoncheck_monitor.py` (with resolved executable, config path, `--acks` passthrough, and 120s timeout) and preview (or apply with `--apply`) the hash-gated Hermes cron job:
 
 ```bash
 hermes canoncheck setup-cron --schedule "10 7 * * *" --timezone America/Chicago --deliver telegram
 hermes canoncheck setup-cron --apply   # create the cron job immediately
 ```
 
-You can also run `hermes canoncheck suggest ./vault` to auto-generate starter YAML assertions from an existing Obsidian vault or docs tree.
+Active `/canoncheck ack` entries stored in `$HERMES_HOME/canoncheck-acks.json` are automatically honored by slash commands, tools, `hermes canoncheck run` / `diff`, and generated monitor wrappers (via `--acks`). You can also run `hermes canoncheck suggest ./vault` to auto-generate starter YAML assertions from an existing Obsidian vault or docs tree.
 
 ---
 

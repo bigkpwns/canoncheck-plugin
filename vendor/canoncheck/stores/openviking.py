@@ -236,7 +236,7 @@ class OpenVikingStore(KnowledgeStore):
                 if prev is None or score > prev.score:
                     by_uri[uri] = SemanticHit(uri=uri, score=score, text=combined)
 
-        if non_404_errors and (not any_succeeded or len(non_404_errors) > 0):
+        if not any_succeeded and non_404_errors:
             err = f"OpenViking search error: {'; '.join(non_404_errors)}"
             with self._lock:
                 self._cache[query] = ([], err, False)

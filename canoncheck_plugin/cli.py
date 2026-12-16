@@ -135,6 +135,8 @@ def setup_parser(parser: Any) -> None:
     cron_p.add_argument("--timezone", default="America/Chicago", help="IANA timezone")
     cron_p.add_argument("--deliver", default="telegram", help="Hermes cron delivery target")
     cron_p.add_argument("--name", default="canoncheck drift audit", help="Cron job name")
+    cron_p.add_argument("--script-name", default="canoncheck_monitor.py", help="Monitor script filename under HERMES_HOME/scripts/")
+    cron_p.add_argument("--bin", dest="binary", default=None, help="Explicit executable path (defaults to resolved `hermes` CLI)")
     cron_p.add_argument("--apply", action="store_true", help="Also run `hermes cron create` immediately")
     cron_p.add_argument("--force", action="store_true", help="Overwrite existing monitor wrapper")
 
@@ -146,9 +148,10 @@ def _handle_setup_cron(args: Any) -> int:
     settings = runtime.load_plugin_settings(hermes_home=home)
     cfg_path = runtime.resolve_config_path(None, hermes_home=home, settings=settings)
     acks_file = runtime.acks_path(hermes_home=home)
-    hermes_bin = shutil.which("hermes") or "hermes"
+    explicit_bin = getattr(args, "binary", None)
+    hermes_bin = str(Path(explicit_bin).expanduser()) if explicit_bin else (shutil.which("hermes") or "hermes")
 
-    script_name = "canoncheck_monitor.py"
+    script_name = Path(getattr(args, "script_name", "canoncheck_monitor.py")).name
     script_path = home / "scripts" / script_name
     if script_path.exists() and not getattr(args, "force", False):
         print(f"Monitor script already exists: {script_path} (pass --force to overwrite)")
