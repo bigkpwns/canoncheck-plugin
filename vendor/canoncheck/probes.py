@@ -598,7 +598,11 @@ def _probe_http_headers(probe: dict[str, Any], settings: AuditSettings) -> Probe
         if exc.code == 405:
             try:
                 headers = _fetch("GET")
-            except Exception as exc2:
+            except urllib.error.HTTPError as exc2:
+                headers = {k.lower(): v for k, v in (exc2.headers.items() if exc2.headers else [])}
+            except (urllib.error.URLError, TimeoutError, OSError) as exc2:
+                if reachability == "soft":
+                    return ProbeResult(ok=True, soft_skipped=True, error=f"Soft-unreachable {url}: {exc2}")
                 return ProbeResult(ok=False, error=f"HTTP headers check failed for {url}: {exc2}")
         else:
             headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}

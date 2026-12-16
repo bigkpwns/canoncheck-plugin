@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import os
 import sys
+import tempfile
+import threading
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import yaml
 
@@ -169,6 +172,66 @@ def load_acks(*, hermes_home: Path | None = None) -> dict[str, dict[str, str]]:
     }
 
 
+_ACKS_THREAD_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _acks_lock(acks_file: Path) -> Iterator[None]:
+    acks_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = acks_file.with_suffix(".json.lock")
+    with _ACKS_THREAD_LOCK:
+        with open(lock_file, "a+b") as fh:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                if fh.tell() == 0 and os.fstat(fh.fileno()).st_size == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _write_acks_atomic(p: Path, acks: dict[str, dict[str, str]]) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"acks": acks}, indent=2, sort_keys=True) + "\n"
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=p.parent,
+            prefix=".canoncheck-acks-",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp_name = tmp.name
+        os.replace(tmp_name, p)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def save_ack(
     fact_id: str,
     days: int,
@@ -181,23 +244,19 @@ def save_ack(
         raise ValueError("Ack duration must be between 1 and 365 days")
     until = ((today or date.today()) + timedelta(days=days)).isoformat()
     p = acks_path(hermes_home=hermes_home)
-    acks = load_acks(hermes_home=hermes_home)
-    acks[fact_id] = {"accepted_until": until, "reason": reason.strip()}
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"acks": acks}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(p)
+    with _acks_lock(p):
+        acks = load_acks(hermes_home=hermes_home)
+        acks[fact_id] = {"accepted_until": until, "reason": reason.strip()}
+        _write_acks_atomic(p, acks)
     return until
 
 
 def remove_ack(fact_id: str, *, hermes_home: Path | None = None) -> bool:
     p = acks_path(hermes_home=hermes_home)
-    acks = load_acks(hermes_home=hermes_home)
-    if fact_id not in acks:
-        return False
-    del acks[fact_id]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"acks": acks}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(p)
+    with _acks_lock(p):
+        acks = load_acks(hermes_home=hermes_home)
+        if fact_id not in acks:
+            return False
+        del acks[fact_id]
+        _write_acks_atomic(p, acks)
     return True
