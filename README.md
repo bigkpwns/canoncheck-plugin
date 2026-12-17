@@ -204,6 +204,19 @@ laptop.soft_ssh              ssh_command   OK      laptop-a               clean
 
 Note that `canoncheck_verify_retire` and `/canoncheck verify` are **strictly read-only**: they confirm whether tombstones remain after reconciliation and never delete files or memories.
 
+### Pre-approval vetting for staged memory batches (`/canoncheck pending`)
+
+When Hermes background self-improvement stages destructive memory edits under `$HERMES_HOME/pending/memory/*.json`, run `/canoncheck pending` (0 tokens), `/canoncheck pending review` (hands off the vetted manifest to Hermes), or `hermes canoncheck pending`:
+
+```text
+PENDING_MEMORY count=2
+- [PIN_CONFLICT] id=3b666222 target=MEMORY.md ops=1 origin=background_review
+    ! [PIN_CONFLICT] Shares matched_entry pin in MEMORY.md with pending batch(es) 2147e962; approving one invalidates the other(s)
+    next: Merge or pick one: /memory pending approve 3b666222 (then discard/re-stage conflicting batch)
+```
+
+Simulates each batch strictly in RAM (never modifies `MEMORY.md`, `USER.md`, or pending JSON files) and flags `UNPINNED` / `STALE_PIN`, `PIN_CONFLICT`, `RETIRED_VALUE`, and `WOULD_DRIFT` (plus `FIXES_DRIFT` when a batch resolves active drift).
+
 ---
 
 ## Supported stores and probes
