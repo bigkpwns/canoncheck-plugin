@@ -43,11 +43,17 @@ def register(ctx) -> None:
         schema=schemas.DOCTOR_SCHEMA,
         handler=tools.handle_doctor,
     )
+    ctx.register_tool(
+        name="canoncheck_pending",
+        toolset=PLUGIN_NAME,
+        schema=schemas.PENDING_SCHEMA,
+        handler=tools.handle_pending,
+    )
     ctx.register_command(
         "canoncheck",
         slash.make_handler(ctx),
-        description="Run 0-token canoncheck drift audit, ack, or reconcile",
-        args_hint="[verbose | diff | list | doctor | json | reconcile | ack <id> <Nd> | verify <id> | help]",
+        description="Run 0-token canoncheck drift audit, pending memory vetting, ack, or reconcile",
+        args_hint="[verbose | diff | list | doctor | pending [review] | json | reconcile | ack <id> <Nd> | verify <id> | help]",
     )
     ctx.register_cli_command(
         name="canoncheck",
@@ -56,7 +62,8 @@ def register(ctx) -> None:
         handler_fn=cli.handle,
         description=(
             "Run deterministic drift checks across Obsidian, SKILL.md, flat memory, "
-            "and OpenViking: `hermes canoncheck {run,diff,list,doctor,verify-retire,suggest,init,setup-cron}`."
+            "OpenViking, and staged pending memory batches: "
+            "`hermes canoncheck {run,diff,list,doctor,pending,verify-retire,suggest,init,setup-cron}`."
         ),
     )
     if SKILL_MD.is_file():

@@ -11,6 +11,7 @@ Use this skill when auditing or reconciling drift between live host/config state
 
 1. **Run the deterministic auditor first (read-only):**
    - In Hermes: call `canoncheck_run` (or run `hermes canoncheck run --json` / `/canoncheck json`).
+   - For staged Hermes background-review memory edits (`$HERMES_HOME/pending/memory/*.json`): call `canoncheck_pending` (or run `/canoncheck pending` / `/canoncheck pending review`). Review each batch's simulated verdict (`SAFE_TO_APPROVE`, `PIN_CONFLICT`, `STALE_OR_INVALID`, `CONFLICTS_WITH_CANON`) and present clear `/memory pending approve <id>` or `/memory pending discard <id>` recommendations (or merge conflicting batches with user approval). Never silently bypass the pending approval gate.
    - Standalone CLI: run `canoncheck run --config <path-to-canoncheck.yaml> --json`.
    - Coding-agent repos: `canoncheck init --repo` generates a lean starter with the `repo_refs` store; `repo_refs` findings (`BROKEN_FILE_REF`, `UNKNOWN_SCRIPT`, `UNKNOWN_ENV_VAR`, `PROBE_ERROR`) mean instruction docs disagree with current repo paths, declared scripts/tasks, or `.env.example`.
    - MCP clients can call `canoncheck_run`, `canoncheck_diff`, `canoncheck_doctor`, and `canoncheck_verify_retire` through the stdio server started by `canoncheck mcp`.

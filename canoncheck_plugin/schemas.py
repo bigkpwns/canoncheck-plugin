@@ -94,3 +94,27 @@ DOCTOR_SCHEMA = {
         "required": [],
     },
 }
+
+PENDING_SCHEMA = {
+    "name": "canoncheck_pending",
+    "description": (
+        "Read-only pre-approval audit of staged Hermes background-review memory batches "
+        "($HERMES_HOME/pending/memory/*.json). Simulates each batch in RAM against live "
+        "MEMORY.md/USER.md and canoncheck.yaml to flag stale/missing entry pins, cross-batch "
+        "pin conflicts, resurrected retired tombstones, and simulated drift before approval."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "config": {
+                "type": "string",
+                "description": "Optional path to canoncheck YAML config.",
+            },
+            "offline": {
+                "type": "boolean",
+                "description": "Skip network probes when simulating flat_memory facts (default false).",
+            },
+        },
+        "required": [],
+    },
+}

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from . import runtime
+from . import pending, runtime
 
 
 def _error_json(message: str) -> str:
@@ -109,6 +109,26 @@ def handle_verify_retire(params: dict[str, Any] | None = None, **kwargs: Any) ->
             return _error_json(str(exc))
 
 
+def handle_pending(params: dict[str, Any] | None = None, **kwargs: Any) -> str:
+    del kwargs
+    args = params or {}
+    try:
+        report = pending.audit_pending_memory(
+            config_path=args.get("config"),
+            offline=bool(args.get("offline", False)),
+        )
+        return pending.format_pending_json(report).strip()
+    except (runtime.CoreLibraryMissingError, ValueError) as exc:
+        return _error_json(str(exc))
+    except Exception as exc:
+        try:
+            from canoncheck.security import redact_secrets
+
+            return _error_json(redact_secrets(str(exc)))
+        except Exception:
+            return _error_json(str(exc))
+
+
 def handle_doctor(params: dict[str, Any] | None = None, **kwargs: Any) -> str:
     del kwargs
     args = params or {}
@@ -130,6 +150,26 @@ def handle_doctor(params: dict[str, Any] | None = None, **kwargs: Any) -> str:
         raw["config_path"] = str(cfg_path)
         raw["core_version"] = getattr(core, "__version__", "unknown")
         return json.dumps(raw, sort_keys=True)
+    except (runtime.CoreLibraryMissingError, ValueError) as exc:
+        return _error_json(str(exc))
+    except Exception as exc:
+        try:
+            from canoncheck.security import redact_secrets
+
+            return _error_json(redact_secrets(str(exc)))
+        except Exception:
+            return _error_json(str(exc))
+
+
+def handle_pending(params: dict[str, Any] | None = None, **kwargs: Any) -> str:
+    del kwargs
+    args = params or {}
+    try:
+        report = pending.audit_pending_memory(
+            config_path=args.get("config"),
+            offline=bool(args.get("offline", False)),
+        )
+        return pending.format_pending_json(report).strip()
     except (runtime.CoreLibraryMissingError, ValueError) as exc:
         return _error_json(str(exc))
     except Exception as exc:

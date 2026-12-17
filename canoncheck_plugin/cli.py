@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import onboarding, runtime
+from . import onboarding, pending, runtime
 
 _MONITOR_WRAPPER_TEMPLATE = '''#!/usr/bin/env python3
 """Deterministic 0-token monitor_script wrapper for `hermes canoncheck`."""
@@ -103,6 +103,24 @@ def setup_parser(parser: Any) -> None:
     doc_p = sub.add_parser("doctor", help="Validate config, stores, SSH binary, and OpenViking status")
     doc_p.add_argument("-c", "--config", default=None, help="Path to canoncheck YAML config")
     doc_p.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    pend_p = sub.add_parser(
+        "pending",
+        help="Read-only pre-approval audit of staged Hermes pending memory batches",
+    )
+    pend_p.add_argument("-c", "--config", default=None, help="Path to canoncheck YAML config")
+    pend_p.add_argument("--offline", action="store_true", help="Skip network probes during simulation")
+    pend_p.add_argument("--json", action="store_true", help="Emit JSON output")
+    pend_p.add_argument(
+        "--monitor",
+        action="store_true",
+        help="Emit CANON_OK when empty and exit 0 (for hash-gated cron wrappers)",
+    )
+    pend_p.add_argument(
+        "--fail-on-pending",
+        action="store_true",
+        help="Exit 1 whenever any pending batch is staged (even if SAFE_TO_APPROVE)",
+    )
 
     ret_p = sub.add_parser(
         "verify-retire", help="Read-only sweep of retired tombstones for one fact id"
@@ -202,8 +220,28 @@ def _handle_setup_cron(args: Any) -> int:
 def handle(args: Any) -> int:
     subcmd = getattr(args, "canoncheck_command", None)
     if not subcmd:
-        print("usage: hermes canoncheck {run,diff,list,doctor,verify-retire,suggest,init,setup-cron}")
+        print("usage: hermes canoncheck {run,diff,list,doctor,pending,verify-retire,suggest,init,setup-cron}")
         return 0
+
+    if subcmd == "pending":
+        try:
+            rep = pending.audit_pending_memory(
+                config_path=getattr(args, "config", None),
+                offline=bool(getattr(args, "offline", False)),
+            )
+        except Exception as exc:
+            print(f"canoncheck: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            sys.stdout.write(pending.format_pending_json(rep))
+        else:
+            sys.stdout.write(pending.format_pending_text(rep, monitor=bool(getattr(args, "monitor", False))))
+        if getattr(args, "monitor", False) or rep.is_clean:
+            return 0
+        if getattr(args, "fail_on_pending", False):
+            return 1
+        has_attention = any(b.verdict != "SAFE_TO_APPROVE" for b in rep.batches)
+        return 1 if has_attention else 0
 
     if subcmd == "setup-cron":
         return _handle_setup_cron(args)

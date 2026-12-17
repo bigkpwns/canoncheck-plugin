@@ -447,6 +447,7 @@ def generate_hermes_config(hermes_home: Path, *, user_home: Path | None = None) 
         "# Next steps:\n"
         "#   1. Run `hermes canoncheck suggest <path-to-obsidian-or-docs>` to discover runbook freshness, SSH, and TLS checks.\n"
         "#   2. Keep 5-20 hard invariants that actually break things, tune min_days_valid for short-lived certs, and add retired tombstones.\n"
-        "#   3. For coding repos, run `canoncheck init --repo` inside each repo to audit AGENTS.md / CLAUDE.md / README.md.\n"
+        "#   3. Use `/canoncheck pending` (or `/canoncheck pending review`) to vet staged Hermes background-review memory edits before approving.\n"
+        "#   4. For coding repos, run `canoncheck init --repo` inside each repo to audit AGENTS.md / CLAUDE.md / README.md.\n"
     )
     return header + yaml.safe_dump(doc, sort_keys=False)

@@ -10,10 +10,10 @@ homepage: https://github.com/bigkpwns/canoncheck-plugin
 description: >-
   0-token deterministic drift detector between live system state and AI agent
   knowledge stores (Obsidian/Markdown, SKILL.md, MEMORY.md, and OpenViking).
-  Adds read-only canoncheck_run, canoncheck_verify_retire, and canoncheck_doctor
-  tools, the /canoncheck slash command (run, diff, list, doctor, verify),
-  `hermes canoncheck` CLI subcommands (including `init --hermes`), and the
-  bundled canoncheck:canoncheck reconciliation skill.
+  Adds read-only canoncheck_run, canoncheck_verify_retire, canoncheck_doctor, and
+  canoncheck_pending tools, the /canoncheck slash command (run, diff, list,
+  doctor, pending, verify), `hermes canoncheck` CLI subcommands (including
+  `init --hermes` and `pending`), and the bundled canoncheck:canoncheck skill.
 requires_hermes: ">=0.21.1"
 tags:
   - drift
@@ -29,6 +29,7 @@ provides_tools:
   - canoncheck_run
   - canoncheck_verify_retire
   - canoncheck_doctor
+  - canoncheck_pending
 provides_hooks: []
 config_schema:
   config_path:

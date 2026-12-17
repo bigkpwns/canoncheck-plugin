@@ -60,9 +60,9 @@ Persistent AI agents accumulate context rot fast. A hostname changes, a cron sch
 
 | Surface | Entry point | Purpose |
 |---|---|---|
-| **Read-only LLM tools** (`toolset: canoncheck`) | `canoncheck_run`, `canoncheck_verify_retire`, `canoncheck_doctor` | Structured, secret-redacted JSON manifests returned directly to the agent with no shell quoting or external venv fragility. |
-| **0-token slash command** | `/canoncheck [verbose \| diff \| list \| doctor \| json \| verify <fact_id>]` | Runs inside the gateway across CLI, TUI, Desktop, Telegram, and Discord without spending model tokens. |
-| **Native Hermes CLI** | `hermes canoncheck {init, run, diff, list, doctor, verify-retire}` | Profile-aware CLI including `init --hermes` zero-secret onboarding and `--monitor` cron gating. |
+| **Read-only LLM tools** (`toolset: canoncheck`) | `canoncheck_run`, `canoncheck_verify_retire`, `canoncheck_doctor`, `canoncheck_pending` | Structured, secret-redacted JSON manifests returned directly to the agent, including in-RAM pre-approval vetting for staged Hermes background-review memory batches. |
+| **0-token slash command** | `/canoncheck [verbose \| diff \| list \| doctor \| pending [review] \| json \| verify <fact_id>]` | Runs inside the gateway across CLI, TUI, Desktop, Telegram, and Discord without spending model tokens. |
+| **Native Hermes CLI** | `hermes canoncheck {init, run, diff, list, doctor, pending, verify-retire, suggest, setup-cron}` | Profile-aware CLI including `init --hermes` zero-secret onboarding, `pending` memory vetting, and `--monitor` cron gating. |
 | **Bundled skill** | `canoncheck:canoncheck` (`skills/canoncheck/SKILL.md`) | Teaches agents the bounded `run -> inspect -> reconcile -> verify-retire` loop, including mixed-entity preservation. |
 
 ---
@@ -137,6 +137,7 @@ Then add your Obsidian/Markdown runbooks, live probes, and `retired:` tombstones
 /canoncheck list                   # configured stores, facts, severities, tags, and tombstones
 /canoncheck validate               # zero-I/O config, regex, and schema preflight
 /canoncheck doctor                 # config, store paths, OpenViking status, and SSH binary check
+/canoncheck pending [json|review]  # vet staged Hermes pending memory batches in RAM (0 tokens; `review` hands off to agent)
 /canoncheck json                   # full JSON reconciliation manifest
 /canoncheck reconcile              # 0-token audit; queues agent reconciliation only on drift
 /canoncheck ack <id> <14d> [why]   # time-boxed risk acceptance (auto-expires)

@@ -104,6 +104,7 @@ def test_manifest_and_fast_register() -> None:
         "canoncheck_run",
         "canoncheck_verify_retire",
         "canoncheck_doctor",
+        "canoncheck_pending",
     }
     assert manifest["provides_hooks"] == []
     assert any("pyyaml" in dep.lower() for dep in manifest["pip_dependencies"])
@@ -119,6 +120,7 @@ def test_manifest_and_fast_register() -> None:
         "canoncheck_run",
         "canoncheck_verify_retire",
         "canoncheck_doctor",
+        "canoncheck_pending",
     }
     assert "canoncheck" in ctx.commands
     assert "canoncheck" in ctx.cli_commands
@@ -147,6 +149,7 @@ def test_manifest_and_fast_register() -> None:
             "canoncheck_run",
             "canoncheck_verify_retire",
             "canoncheck_doctor",
+            "canoncheck_pending",
         }
     finally:
         sys.modules.pop(mod_name, None)
@@ -433,3 +436,129 @@ def test_review_regressions_cwd_relative_config_ack_parity_reconcile_false_and_v
     if sibling_src.is_dir():
         proc = subprocess.run([sys.executable, str(sync_script), "--check"], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
+
+
+def test_pending_memory_vetting_tool_slash_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile_home, _ = _make_profile_fixture(tmp_path)
+    (profile_home / "memories").mkdir(parents=True, exist_ok=True)
+    mem = profile_home / "memories" / "MEMORY.md"
+    orig_mem = "Endpoint: http://127.0.0.1:12434\n§\nHost notes: stable desktop build"
+    mem.write_text(orig_mem, encoding="utf-8")
+    cfg = profile_home / "canoncheck.yaml"
+    cfg.write_text(
+        cfg.read_text(encoding="utf-8").replace(
+            (profile_home / "MEMORY.md").as_posix(), mem.as_posix()
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.setattr(runtime, "get_hermes_home", lambda: profile_home)
+
+    # 1. Empty pending queue -> clean / PENDING_NONE / monitor CANON_OK
+    empty_json = json.loads(tools.handle_pending({}))
+    assert empty_json["ok"] is True
+    assert empty_json["status"] == "clean"
+    assert empty_json["count"] == 0
+    assert "PENDING_NONE" in slash.handle("pending")
+
+    parser = argparse.ArgumentParser(prog="hermes canoncheck")
+    plugin_cli.setup_parser(parser)
+    capsys.readouterr()
+    mon_args = parser.parse_args(["pending", "--monitor"])
+    assert mon_args.func(mon_args) == 0
+    assert capsys.readouterr().out == "CANON_OK\n"
+
+    # 2. Stage 5 batches exercising SAFE_TO_APPROVE, PIN_CONFLICT, STALE_PIN, RETIRED_VALUE, WOULD_DRIFT
+    pdir = profile_home / "pending" / "memory"
+    pdir.mkdir(parents=True)
+
+    def _stage(bid: str, created: float, ops: list[dict[str, Any]]) -> None:
+        (pdir / f"{bid}.json").write_text(
+            json.dumps(
+                {
+                    "id": bid,
+                    "subsystem": "memory",
+                    "action": "batch",
+                    "summary": f"batch {bid}",
+                    "origin": "background_review",
+                    "created_at": created,
+                    "payload": {"action": "batch", "target": "memory", "operations": ops},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # Conflict pair on the same matched_entry
+    _stage(
+        "c1",
+        100.0,
+        [{"action": "patch", "old_text": "stable desktop build", "content": "stable desktop build v2", "matched_entry": "Host notes: stable desktop build"}],
+    )
+    _stage(
+        "c2",
+        101.0,
+        [{"action": "patch", "old_text": "Host notes", "content": "Desktop notes", "matched_entry": "Host notes: stable desktop build"}],
+    )
+    # Stale pin
+    _stage(
+        "s1",
+        102.0,
+        [{"action": "remove", "old_text": "gone", "matched_entry": "No longer in MEMORY.md"}],
+    )
+    # Resurrects retired tombstone old.lan:12434
+    _stage(
+        "r1",
+        103.0,
+        [{"action": "add", "content": "Fallback route old.lan:12434"}],
+    )
+    # Breaks live flat_memory assertion (Endpoint: http://127.0.0.1:12434 -> wrong port)
+    _stage(
+        "d1",
+        104.0,
+        [{"action": "patch", "old_text": "http://127.0.0.1:12434", "content": "http://127.0.0.1:9999", "matched_entry": "Endpoint: http://127.0.0.1:12434"}],
+    )
+    # Clean standalone add
+    _stage("ok1", 105.0, [{"action": "add", "content": "Backup verified nightly."}])
+
+    res = json.loads(tools.handle_pending({}))
+    assert res["ok"] is True
+    assert res["status"] == "pending"
+    assert res["count"] == 6
+    by_id = {b["id"]: b for b in res["batches"]}
+    assert by_id["ok1"]["verdict"] == "SAFE_TO_APPROVE"
+    assert by_id["c1"]["verdict"] == "PIN_CONFLICT"
+    assert by_id["c2"]["verdict"] == "PIN_CONFLICT"
+    assert by_id["s1"]["verdict"] == "STALE_OR_INVALID"
+    assert by_id["r1"]["verdict"] == "CONFLICTS_WITH_CANON"
+    assert any(i["code"] == "RETIRED_VALUE" for i in by_id["r1"]["issues"])
+    assert by_id["d1"]["verdict"] == "CONFLICTS_WITH_CANON"
+    assert any(i["code"] == "WOULD_DRIFT" for i in by_id["d1"]["issues"])
+
+    # Slash text + review injection
+    text_out = slash.handle("pending")
+    assert "PENDING_MEMORY count=6" in text_out
+    assert "[PIN_CONFLICT] id=c1" in text_out
+    assert "[SAFE_TO_APPROVE] id=ok1" in text_out
+
+    injected: list[str] = []
+
+    class _InjectCtx:
+        def inject_message(self, content: str, *, role: str = "user", session_key: str = "") -> bool:
+            injected.append(content)
+            return True
+
+    rev_out = slash.handle("pending review", ctx=_InjectCtx(), session_key="sess-pending")
+    assert "queued agent review turn" in rev_out.lower()
+    assert len(injected) == 1 and "PIN_CONFLICT" in injected[0]
+
+    # CLI exits 1 when attention batches exist
+    capsys.readouterr()
+    cli_args = parser.parse_args(["pending", "--json"])
+    assert cli_args.func(cli_args) == 1
+    assert json.loads(capsys.readouterr().out)["count"] == 6
+
+    # Strictly read-only: MEMORY.md must be byte-identical
+    assert mem.read_text(encoding="utf-8") == orig_mem

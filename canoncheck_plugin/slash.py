@@ -6,7 +6,7 @@ import re
 import shlex
 from typing import Any, Callable
 
-from . import runtime
+from . import pending, runtime
 
 USAGE = (
     "Usage:\n"
@@ -18,6 +18,7 @@ USAGE = (
     "  /canoncheck list                   List configured stores, facts, and tombstones\n"
     "  /canoncheck validate               Zero-I/O config, regex, and schema preflight\n"
     "  /canoncheck doctor                 Validate config, stores, SSH, and OpenViking\n"
+    "  /canoncheck pending [json|review]  Vet staged Hermes background-review memory batches (0 tokens)\n"
     "  /canoncheck json                   Return structured JSON reconciliation manifest\n"
     "  /canoncheck reconcile              0-token audit; queue agent reconciliation only on drift\n"
     "  /canoncheck verify <fact_id>       Read-only retired-value sweep for one fact\n"
@@ -47,6 +48,66 @@ def handle(raw_args: str = "", *, ctx: Any = None, session_key: str = "") -> str
         tokens = shlex.split(raw_args or "")
     except ValueError:
         tokens = (raw_args or "").split()
+
+    if tokens and tokens[0].lower() == "pending":
+        sub_tokens = tokens[1:]
+        want_json = False
+        want_offline = False
+        want_review = False
+        explicit_cfg = None
+        idx = 0
+        while idx < len(sub_tokens):
+            st = sub_tokens[idx].lower()
+            if st in {"json", "--json"}:
+                want_json = True
+            elif st in {"offline", "--offline"}:
+                want_offline = True
+            elif st in {"review", "reconcile"}:
+                want_review = True
+            elif st in {"-c", "--config"}:
+                if idx + 1 >= len(sub_tokens):
+                    return "Missing config path after --config."
+                explicit_cfg = sub_tokens[idx + 1]
+                idx += 1
+            else:
+                return f"Unknown argument for pending: {sub_tokens[idx]}\n{USAGE}"
+            idx += 1
+        try:
+            rep = pending.audit_pending_memory(config_path=explicit_cfg, offline=want_offline)
+            if want_review:
+                if rep.is_clean:
+                    return "PENDING_NONE (0 staged memory batches)"
+                manifest = pending.format_pending_json(rep).strip()
+                inject_fn = getattr(ctx, "inject_message", None)
+                if callable(inject_fn) and session_key:
+                    prompt = (
+                        "Load the `canoncheck:canoncheck` skill and review the pre-vetted staged "
+                        "Hermes memory batches below. Summarize the verdict for each batch, resolve "
+                        "any PIN_CONFLICT by proposing a clean combined memory edit or stating which "
+                        "batch to approve/discard, and recommend exact `/memory pending approve <id>` "
+                        "or `/memory pending discard <id>` actions (or apply only with user confirmation).\n\n"
+                        f"```json\n{manifest}\n```"
+                    )
+                    injected = inject_fn(prompt, role="user", session_key=session_key)
+                    if injected is not False:
+                        return f"Staged pending memory detected ({len(rep.batches)} batch(es)); queued agent review turn."
+                    return (
+                        f"Staged pending memory detected ({len(rep.batches)} batch(es)); gateway declined "
+                        f"message injection. Vetted manifest:\n```json\n{manifest}\n```"
+                    )
+                return f"Staged pending memory ({len(rep.batches)} batch(es)):\n```json\n{manifest}\n```"
+            if want_json:
+                return f"```json\n{pending.format_pending_json(rep).strip()}\n```"
+            return pending.format_pending_text(rep).strip()
+        except (runtime.CoreLibraryMissingError, ValueError) as exc:
+            return f"canoncheck error: {exc}"
+        except Exception as exc:
+            try:
+                from canoncheck.security import redact_secrets
+
+                return f"canoncheck error: {redact_secrets(str(exc))}"
+            except Exception:
+                return f"canoncheck error: {exc}"
 
     if tokens and tokens[0].lower() == "ack":
         if len(tokens) < 3:
