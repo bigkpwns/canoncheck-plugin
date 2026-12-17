@@ -38,6 +38,7 @@ Persistent AI agents accumulate context rot fast. A hostname changes, a cron sch
 `canoncheck` is built for Hermes users whose agents operate across **real hosts, configs, and multiple memory stores**:
 
 - **Hermes + multi-store memory setups:** Users pairing Obsidian/Markdown runbooks, `SKILL.md` trees, `MEMORY.md`, and an external memory provider (OpenViking, Mem0, Supermemory, Hindsight, or Holographic) who want deterministic contradiction checks and verified fact retirement.
+- **Hermes background memory review users (`/memory pending`):** Operators whose background self-improvement reviews stage pending destructive memory edits and want deterministic pre-approval vetting (catching pin collisions, stale pins, tombstone resurrection, and live-fact drift) either interactively or via an opt-in scheduled reconciliation cron.
 - **Homelab and local-AI operators:** Multi-host Windows/Linux fleets running local inference (`llama-swap`, `llama.cpp`, Ollama), scheduled cron fleets, and mobile laptops on LAN/VPN (`reachability: soft`).
 - **Solo / founding security engineers and small IT/MSP teams:** Enforcing runbook freshness (`last_verified` TTLs), JSON control baselines (`json_all_match`), TLS expiry windows, forbidden-port checks (`expect_open: false`), and decommissioned-host tombstones without a heavy GRC/CMDB stack.
 - **Dual-agent workflows:** Running Hermes as an autonomous ops daemon alongside an interactive engineering agent (Antigravity, Claude Code, Codex) where stale memory in one store silently breaks the other.
@@ -204,9 +205,9 @@ laptop.soft_ssh              ssh_command   OK      laptop-a               clean
 
 Note that `canoncheck_verify_retire` and `/canoncheck verify` are **strictly read-only**: they confirm whether tombstones remain after reconciliation and never delete files or memories.
 
-### Pre-approval vetting for staged memory batches (`/canoncheck pending`)
+### Pre-approval vetting and triage for staged memory batches (`/canoncheck pending`)
 
-When Hermes background self-improvement stages destructive memory edits under `$HERMES_HOME/pending/memory/*.json`, run `/canoncheck pending` (0 tokens), `/canoncheck pending review` (hands off the vetted manifest to Hermes), or `hermes canoncheck pending`:
+When Hermes background self-improvement stages destructive memory edits under `$HERMES_HOME/pending/memory/*.json`, `canoncheck` simulates each batch strictly in RAM (never modifies `MEMORY.md`, `USER.md`, or pending JSON files) and flags `UNPINNED` / `STALE_PIN`, `PIN_CONFLICT`, `RETIRED_VALUE`, and `WOULD_DRIFT` (plus `FIXES_DRIFT` when a batch resolves active drift).
 
 ```text
 PENDING_MEMORY count=2
@@ -215,7 +216,20 @@ PENDING_MEMORY count=2
     next: Merge or pick one: /memory pending approve 3b666222 (then discard/re-stage conflicting batch)
 ```
 
-Simulates each batch strictly in RAM (never modifies `MEMORY.md`, `USER.md`, or pending JSON files) and flags `UNPINNED` / `STALE_PIN`, `PIN_CONFLICT`, `RETIRED_VALUE`, and `WOULD_DRIFT` (plus `FIXES_DRIFT` when a batch resolves active drift).
+Two ways to use it:
+
+- **Interactive pre-approval (default):** run `/canoncheck pending` (0 tokens) for the scorecard, or `/canoncheck pending review` to hand the vetted manifest to Hermes in chat for merge guidance and exact `/memory pending approve|discard <id>` commands.
+- **Opt-in automated cron triage:** add a `command` fact calling `hermes canoncheck pending --offline --fail-on-pending` in `canoncheck.yaml` so your hash-gated daily monitor stays `CANON_OK` (0 tokens) when the pending queue is empty, and wakes Hermes only when batches are staged. In your cron prompt, instruct the woken agent to call `canoncheck_pending`, apply `SAFE_TO_APPROVE` edits via the `memory` tool, merge `PIN_CONFLICT` batches cleanly against live state, discard `STALE_OR_INVALID` or `CONFLICTS_WITH_CANON` batches without applying them, re-run `canoncheck` to confirm `CANON_OK`, and deliver a concise summary of what changed. (`canoncheck` itself remains strictly read-only; only an explicitly opted-in cron prompt authorizes the agent to act on vetted batches.)
+
+```yaml
+  - id: hermes.pending_memory
+    description: "Vet staged Hermes background-review memory batches"
+    tags: [hermes, memory, pending]
+    probe:
+      type: command
+      argv: ["hermes", "canoncheck", "pending", "--offline", "--fail-on-pending"]
+    stores: []
+```
 
 ---
 
