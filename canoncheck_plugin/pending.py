@@ -495,7 +495,7 @@ def audit_pending_memory(
                     origin="unknown",
                     summary="",
                     verdict="STALE_OR_INVALID",
-                    recommended_action=f"/memory pending discard {bid}",
+                    recommended_action=f"/memory pending reject {bid}",
                     issues=(
                         PendingIssue(
                             code="INVALID_RECORD",
@@ -528,10 +528,10 @@ def audit_pending_memory(
         codes = {i.code for i in issues}
         if codes & {"UNPINNED", "STALE_PIN", "SPAN_MISMATCH", "UNKNOWN_ACTION", "INVALID_RECORD"}:
             verdict = "STALE_OR_INVALID"
-            recommended = f"/memory pending discard {bid}"
+            recommended = f"/memory pending reject {bid}"
         elif codes & {"RETIRED_VALUE", "WOULD_DRIFT"}:
             verdict = "CONFLICTS_WITH_CANON"
-            recommended = f"/memory pending discard {bid}"
+            recommended = f"/memory pending reject {bid}"
         elif "PIN_CONFLICT" in codes:
             verdict = "PIN_CONFLICT"
             recommended = f"Merge or pick one: /memory pending approve {bid} (then discard/re-stage conflicting batch)"

@@ -218,7 +218,7 @@ PENDING_MEMORY count=2
 
 Two ways to use it:
 
-- **Interactive pre-approval (default):** run `/canoncheck pending` (0 tokens) for the scorecard, or `/canoncheck pending review` to hand the vetted manifest to Hermes in chat for merge guidance and exact `/memory pending approve|discard <id>` commands.
+- **Interactive pre-approval (default):** run `/canoncheck pending` (0 tokens) for the scorecard, or `/canoncheck pending review` to hand the vetted manifest to Hermes in chat for merge guidance and exact `/memory pending approve|reject <id>` commands.
 - **Opt-in automated cron triage:** add a `command` fact calling `hermes canoncheck pending --offline --fail-on-pending` in `canoncheck.yaml` so your hash-gated daily monitor stays `CANON_OK` (0 tokens) when the pending queue is empty, and wakes Hermes only when batches are staged. In your cron prompt, instruct the woken agent to call `canoncheck_pending`, apply `SAFE_TO_APPROVE` edits via the `memory` tool, merge `PIN_CONFLICT` batches cleanly against live state, discard `STALE_OR_INVALID` or `CONFLICTS_WITH_CANON` batches without applying them, re-run `canoncheck` to confirm `CANON_OK`, and deliver a concise summary of what changed. (`canoncheck` itself remains strictly read-only; only an explicitly opted-in cron prompt authorizes the agent to act on vetted batches.)
 
 ```yaml

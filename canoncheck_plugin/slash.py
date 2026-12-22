@@ -84,8 +84,8 @@ def handle(raw_args: str = "", *, ctx: Any = None, session_key: str = "") -> str
                         "Load the `canoncheck:canoncheck` skill and review the pre-vetted staged "
                         "Hermes memory batches below. Summarize the verdict for each batch, resolve "
                         "any PIN_CONFLICT by proposing a clean combined memory edit or stating which "
-                        "batch to approve/discard, and recommend exact `/memory pending approve <id>` "
-                        "or `/memory pending discard <id>` actions (or apply only with user confirmation).\n\n"
+                        "batch to approve/reject, and recommend exact `/memory pending approve <id>` "
+                        "or `/memory pending reject <id>` actions (or apply only with user confirmation).\n\n"
                         f"```json\n{manifest}\n```"
                     )
                     injected = inject_fn(prompt, role="user", session_key=session_key)
