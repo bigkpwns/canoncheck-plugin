@@ -216,6 +216,9 @@ class OpenVikingStore(KnowledgeStore):
                 uri = str(item.get("uri", "")).strip()
                 if not uri:
                     continue
+                uri_lower = uri.lower()
+                if any(ex in uri_lower for ex in self.exclude_uri_substrings):
+                    continue
                 score = float(item.get("score", 0.0) or 0.0)
                 parts = [
                     str(item.get("abstract") or "").strip(),

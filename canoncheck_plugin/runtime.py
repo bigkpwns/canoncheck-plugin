@@ -69,9 +69,18 @@ def load_plugin_settings(*, hermes_home: Path | None = None) -> dict[str, Any]:
 def ensure_core_importable(*, settings: dict[str, Any] | None = None) -> Any:
     """Import and return the `canoncheck` core package, searching configured/dev paths."""
     try:
-        return importlib.import_module("canoncheck")
+        mod = importlib.import_module("canoncheck")
+        if getattr(mod, "__file__", None):
+            importlib.import_module("canoncheck.config")
+            return mod
+        # Evict PEP 420 empty namespace package (e.g., cwd contains a `canoncheck/` repo dir).
+        for key in list(sys.modules):
+            if key == "canoncheck" or key.startswith("canoncheck."):
+                sys.modules.pop(key, None)
     except ModuleNotFoundError:
-        pass
+        for key in list(sys.modules):
+            if key == "canoncheck" or key.startswith("canoncheck."):
+                sys.modules.pop(key, None)
 
     cfg = settings if settings is not None else load_plugin_settings()
     candidates: list[Path] = []
@@ -92,7 +101,9 @@ def ensure_core_importable(*, settings: dict[str, Any] | None = None) -> Any:
             if as_str not in sys.path:
                 sys.path.insert(0, as_str)
             try:
-                return importlib.import_module("canoncheck")
+                mod = importlib.import_module("canoncheck")
+                if getattr(mod, "__file__", None):
+                    return mod
             except ModuleNotFoundError:
                 continue
 

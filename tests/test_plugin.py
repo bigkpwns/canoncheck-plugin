@@ -562,3 +562,22 @@ def test_pending_memory_vetting_tool_slash_cli(
 
     # Strictly read-only: MEMORY.md must be byte-identical
     assert mem.read_text(encoding="utf-8") == orig_mem
+
+
+def test_ensure_core_importable_evicts_namespace_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+    from canoncheck_plugin import runtime
+
+    ns_pkg = types.ModuleType("canoncheck")
+    ns_pkg.__file__ = None
+    ns_pkg.__path__ = []  # mimics PEP 420 empty namespace package from cwd
+    monkeypatch.setitem(sys.modules, "canoncheck", ns_pkg)
+    for k in list(sys.modules):
+        if k.startswith("canoncheck."):
+            monkeypatch.delitem(sys.modules, k, raising=False)
+
+    mod = runtime.ensure_core_importable(settings={})
+    assert getattr(mod, "__file__", None) is not None
+    import canoncheck.config  # noqa: F401
+    assert hasattr(canoncheck.config, "load_config")

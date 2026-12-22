@@ -254,11 +254,19 @@ def _extract_from_stdout(out: str, probe: dict[str, Any]) -> ProbeResult:
     return ProbeResult(ok=True, value=out, raw=out)
 
 
+_DEFAULT_COMMAND_ERROR_MAX_CHARS = 2000
+
+
 def _probe_command(probe: dict[str, Any], settings: AuditSettings) -> ProbeResult:
     argv = probe.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         return ProbeResult(ok=False, error="command probe requires non-empty string list 'argv'")
     timeout = float(probe.get("timeout", settings.default_timeout_seconds))
+    raw_max_err = probe.get("max_error_chars", _DEFAULT_COMMAND_ERROR_MAX_CHARS)
+    try:
+        max_error_chars = max(1, int(raw_max_err))
+    except (TypeError, ValueError):
+        max_error_chars = _DEFAULT_COMMAND_ERROR_MAX_CHARS
     try:
         proc = subprocess.run(
             argv,
@@ -273,7 +281,7 @@ def _probe_command(probe: dict[str, Any], settings: AuditSettings) -> ProbeResul
         return ProbeResult(ok=False, error=f"Command execution failed: {exc}")
 
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip()[:200]
+        err = (proc.stderr or proc.stdout).strip()[:max_error_chars]
         if settings.redact_secrets:
             err = redact_secrets(err)
         return ProbeResult(ok=False, error=f"Command exited {proc.returncode}: {err}")
